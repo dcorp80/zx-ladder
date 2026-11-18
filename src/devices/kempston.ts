@@ -8,7 +8,7 @@ export interface KempstonSettings {
   suppressKey: boolean;
 }
 export const DEFAULT_KEMPSTON: KempstonSettings = {
-  mouseEnabled: false,
+  mouseEnabled: true,
   swapButtons: false,
   gamepadEnabled: true,
   fireKey: "Space",
