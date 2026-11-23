@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.8.0 — 2026-11-23
+
+### Added
+
+- Add a saved **Border colour delay** number input below Video's **384×304 mode**
+  checkbox. Enter an integer from −16 to +16 pixels, or leave it blank to follow
+  the preset default. Negative values move border colours earlier; positive
+  values move them later. Explicit values survive preset changes, cold boot,
+  ROM replacement and browser restarts without changing CPU or audio timing.
+
+### Improved
+
+- Align CPU clock phases without an extra cold-start edge. Apply live Turbo
+  changes at the shared falling clock boundary. Supply each CPU memory-read
+  result once, in its granted memory slot.
+- Service I/O once per nIORQ assertion at slot head or after Turbo's rising edge,
+  with interrupt acknowledge selected by nM1. Timestamp FE/beeper and AY events
+  at the same unshifted service time.
+- Apply the preset's border colour delay only to presentation: one pixel for
+  Pentagon and zero for Lviv. Preserve delayed colours across frame and
+  audio-batch boundaries.
+- Preserve raster and symbol phase when replacing the video preset. Hide its
+  first incomplete capture and exclude that interval from CPU-load sampling.
+  Retain symbol-clock phase across execution chunks and retried slots.
+- Adjust Pentagon horizontal blanking to start at H=62, changing its visible
+  crop from 370×304 to 368×304 pixels.
+- Use explicit tape-loader completion state for disk bootstrap handoff instead
+  of matching a user-visible status message.
+
+### Fixed
+
+- Keep Reset asserted for at least six CPU half-cycles even when released just
+  before the sixth edge, while retaining immediate release after a longer hold.
+
 ## 0.7.0 — 2026-11-17
 
 ### Added

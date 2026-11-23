@@ -14,6 +14,8 @@ import type { KempstonInput } from "../devices/kempston";
 import type { KeyboardDevice } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
 import {
+  type BorderSampleOffset,
+  isBorderSampleOffset,
   PENTAGON_VIDEO_PRESET,
   VIDEO_PRESETS,
   type VideoPreset,
@@ -90,6 +92,7 @@ export interface MachineLike {
   readonly presentationVersion?: number;
   dispose?(): void;
   readonly videoPreset: VideoPreset;
+  readonly borderSampleOffset?: BorderSampleOffset;
   readonly timing: RasterTiming;
   readonly keyboard: KeyboardDevice;
   readonly width: number;
@@ -114,6 +117,7 @@ export interface MachineLike {
   setTurbo(enabled: boolean): void;
   setReset(pressed: boolean): void;
   setVideoPreset(preset: VideoPreset): void;
+  setBorderSampleOffset?(value: BorderSampleOffset): void;
   advancePixels(count: number): number;
   advanceFrame(): void;
   renderFrame(
@@ -158,6 +162,7 @@ export interface CreateStoreDeps {
     mode48k?: boolean;
     rtcEnabled?: boolean;
     videoPreset?: VideoPreset;
+    borderSampleOffset?: BorderSampleOffset;
   }) => MachineLike;
   hostLoopFactory?: (
     machine: MachineLike,
@@ -234,6 +239,7 @@ export interface Store {
   readonly isRunning: Accessor<boolean>;
   readonly fps: Accessor<number | null>;
   readonly videoPreset: Accessor<VideoPreset>;
+  readonly borderSampleOffset: Accessor<BorderSampleOffset>;
   readonly turbo: Accessor<boolean>;
   readonly mode48k: Accessor<boolean>;
   readonly rtcEnabled: Accessor<boolean>;
@@ -251,6 +257,7 @@ export interface Store {
   stepFrame(): void;
   coldBoot(): void;
   setVideoPreset(id: string): void;
+  setBorderSampleOffset(value: BorderSampleOffset): void;
   set48kMode(enabled: boolean): void;
   setRtcEnabled(enabled: boolean): void;
   setTurbo(enabled: boolean): void;
@@ -438,6 +445,8 @@ export async function createAppStore(
     const [fps, setFps] = createSignal<number | null>(null);
     const [videoPreset, setVideoPresetSignal] =
       createSignal<VideoPreset>(initialVideoPreset);
+    const [borderSampleOffset, setBorderSampleOffsetSignal] =
+      createSignal<BorderSampleOffset>(config.borderSampleOffset);
     const [mode48k, set48kModeSignal] = createSignal(config.mode48k);
     const [rtcEnabled, setRtcEnabledSignal] = createSignal(config.rtcEnabled);
     const [turbo, setTurboSignal] = createSignal(config.turbo);
@@ -522,6 +531,7 @@ export async function createAppStore(
           ayStereo: ayStereo(),
           ayMiddle: ayMiddle(),
           videoPreset: videoPreset().id,
+          borderSampleOffset: borderSampleOffset(),
           turbo: turbo(),
           mode48k: mode48k(),
           rtcEnabled: rtcEnabled(),
@@ -656,6 +666,7 @@ export async function createAppStore(
           mode48k: mode48k(),
           rtcEnabled: rtcEnabled(),
           videoPreset: videoPreset(),
+          borderSampleOffset: borderSampleOffset(),
         });
         next.setShowTechnicalFields?.(showTechnicalFields());
       } catch (cause) {
@@ -1174,6 +1185,24 @@ export async function createAppStore(
       },
       fps,
       videoPreset,
+      borderSampleOffset,
+      setBorderSampleOffset(value) {
+        if (!isBorderSampleOffset(value) || value === borderSampleOffset())
+          return;
+        try {
+          machine()?.setBorderSampleOffset?.(value);
+          setBorderSampleOffsetSignal(value);
+          persistConfig();
+          refresh();
+        } catch (cause) {
+          setError(
+            messageForError(
+              cause,
+              "The border colour delay could not be changed.",
+            ),
+          );
+        }
+      },
       turbo,
       mode48k,
       rtcEnabled,

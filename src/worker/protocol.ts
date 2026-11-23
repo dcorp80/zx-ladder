@@ -3,7 +3,7 @@ import type { DiskDrive, DiskState } from "../devices/betaDisk";
 import type { KempstonInput } from "../devices/kempston";
 import type { SpectrumKey } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
-import type { VideoPreset } from "../devices/videoPresets";
+import type { BorderSampleOffset, VideoPreset } from "../devices/videoPresets";
 import type { TapeState } from "../files/tape";
 
 export type KeyboardCommand =
@@ -23,6 +23,7 @@ export type Command =
       mode48k?: boolean;
       rtcEnabled?: boolean;
       preset: VideoPreset;
+      borderSampleOffset?: BorderSampleOffset;
       turbo: boolean;
       /** Transfer completed capture planes for main-thread RGBA expansion. */
       rawFrames?: boolean;
@@ -30,6 +31,7 @@ export type Command =
   | { type: "run"; value: boolean }
   | { type: "step"; pixels?: number }
   | { type: "video"; preset: VideoPreset }
+  | { type: "borderSampleOffset"; value: BorderSampleOffset }
   | {
       type:
         | "border"

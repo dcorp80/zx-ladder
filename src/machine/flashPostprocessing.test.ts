@@ -136,7 +136,7 @@ it.each([
   [PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET],
   [LVIV_VIDEO_PRESET, PENTAGON_VIDEO_PRESET],
 ])(
-  "retains capture phase across a partial-trigger rephase from %s to %s",
+  "retains FLASH across a preset replacement from %s to %s without presenting a partial capture",
   (before, after) => {
     const { current, legacy } = pair(before);
     for (let frame = 0; frame < 15; frame++) {
@@ -154,6 +154,13 @@ it.each([
     legacy.advanceFrame();
     expect(current.frameCount).toBe(16);
     expect(current.counters[Counter.flash]).toBe(17);
+    expect(current.hasFrame).toBe(false);
+    expect(legacy.hasFrame).toBe(false);
+    current.advanceFrame();
+    legacy.advanceFrame();
+    expect(current.hasFrame).toBe(true);
+    expect(current.frameCount).toBe(17);
+    expect(current.counters[Counter.flash]).toBe(18);
     expect(completed(current).flashPhase).toBe(1);
     const pixel = paperPixel(current);
     expect([
@@ -204,6 +211,7 @@ it("keeps a visible custom FLASH trigger resolved at each capture", () => {
     vOrigin: 0,
     vAdvance: 0,
     borderShift: 0,
+    borderSampleOffsetTicks: 0,
     hBorder: [0, 1],
     hBlank: [0, 1],
     hSync: [0, 1],

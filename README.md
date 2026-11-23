@@ -5,21 +5,21 @@ Hardware-like ZX Spectrum emulator built with Solid and the half-cycle
 
 **[Run ZX Ladder in your browser](https://dcorp80.github.io/zx-ladder/)**
 
-Version **0.7.0** — see [CHANGELOG](CHANGELOG.md). The header displays the package
+Version **0.8.0** — see [CHANGELOG](CHANGELOG.md). The header displays the package
 version; hover over it to see the build commit.
 
-**New in 0.7.0: ROM slots, automatic media loading and master sound controls.**
-Manage ROM0 and ROM1 independently and choose a saved 48K startup mode. Machine
-controls remain available when folded, including Cold boot while running.
-Host Shift produces uppercase letters, and mobile CS/SS/Extended controls toggle.
+**New in 0.8.0: adjustable border colour delay and revised raster timing.**
+Video gains a saved **Border colour delay** control from −16 to +16 pixels.
+Negative values move border colours earlier; positive values move them later.
+Leave it blank to follow the preset default: one pixel for Pentagon, zero for
+Lviv. The setting changes border presentation while CPU and audio timing remain
+unchanged.
 
-Add or drop one supported media file, directly or inside a ZIP, to load it
-automatically. Media Run can jump to the screen while focusing the keyboard;
-disable jumping in Settings. Tape and TR-DOS keep their folded state and expose
-mounted names and eligible Run buttons in their headers. Reset rewinds tape.
-Sound gains header Mute/master volume controls, AY works in either memory mode,
-and fresh settings use 10% beeper volume. Pentagon with technical fields hidden
-is the default display.
+Cold start uses only the CPU edges scheduled within each raster slot, and live
+Turbo changes take effect at a shared falling clock boundary. Video-preset
+changes preserve raster and symbol phase; incomplete replacement captures stay
+hidden until a complete new frame is available. Pentagon's visible crop is now
+368×304 pixels.
 
 TR-DOS disks support basic TRD and SCL loading without a TR-DOS ROM. A single
 imported disk loads into A; Files also offers Mount A, Mount B, or Load for
@@ -114,8 +114,9 @@ accessible when the section is folded.
   Releasing Reset while running opens and focuses the keyboard; paused Reset
   leaves focus on its button.
 - **Turbo** selects 7 MHz CPU operation; the video clock stays at 7 MHz.
-  It can be changed while running. The requested divider is latched on the
-  next `nM1` low-to-high transition and used from the following pixel slot.
+  It can be changed while running. The requested divider is latched at the
+  shared falling clock boundary after an odd 7 MHz slot and used from the
+  following slot. Cold start executes no extra CPU edge.
 - **Free run** removes real-time pacing and runs continuous worker batches,
   yielding after a bounded 4 ms work budget and presenting the latest completed frame.
   It switches live without resetting the machine and is independent of CPU
@@ -127,6 +128,15 @@ accessible when the section is folded.
   and accumulated clocks; a running emulator continues running.
 - **Show border** overlays the sampled border latch on captured symbols.
   Turning it off exposes the symbol data captured outside the paper area.
+- **Border colour delay**, below **384×304 mode**, accepts integer offsets from
+  −16 to +16 pixels. Negative values move border colours earlier; positive
+  values move them later.
+  Leave it blank to follow the selected preset: one pixel for Pentagon and zero
+  for Lviv, shown as the input's placeholder. An explicit value persists across
+  preset changes, cold boot and browser restarts.
+  Changes affect subsequent captured border colours; an already completed
+  image stays unchanged until another frame is captured. CPU, FE/beeper and
+  AY timing are unchanged.
 - **Show technical fields** is off by default. With it off, the canvas displays only the
   visible screen and border, surrounded by a black frame (8 px on desktop,
   4 px on mobile). Sync, blanking
@@ -139,7 +149,7 @@ accessible when the section is folded.
 The Pentagon video preset uses 448 × 320 pixels, 71,680 base CPU ticks per
 frame, and a derived rate of 48.828125 Hz. Lviv uses 448 × 312 pixels,
 69,888 base CPU ticks, and approximately 50.080128 Hz. The full view includes
-sync and blanking; the visible-only view is 370 × 304 for Pentagon and
+sync and blanking; the visible-only view is 368 × 304 for Pentagon and
 352 × 288 for Lviv. Both use the same uncontended machine and 7 MHz
 memory-slot clock. Video presets define raster counters, signal windows,
 INT timing, and FLASH advancement/bit selection independently of that clock.
@@ -166,6 +176,11 @@ Memory pages fully covered by one owner and without interceptors dispatch direct
 to that owner. Conditional memory interceptors run in priority order, checking
 exact address ranges before handling an access or passing it through to backing
 memory. ROM protection stays in the memory handler; I/O decoding is separate.
+
+Each new nMREQ high-to-low transition outside refresh grants one memory slot to
+the CPU. A read supplies its result directly to the CPU data bus once; holding
+nMREQ and nRD low does not repeat the access or resupply the byte on later
+slots. Other slots remain available for video fetches.
 
 The Keyboard section places the keyboard first, followed by Cursor keys,
 Keyboard layout and Keyboard color selectors, then the legend. Host-key captions
@@ -564,7 +579,9 @@ The Ticks meter counts elapsed 7 MHz raster slots, independently of CPU turbo.
 Execution chunks report processed-slot deltas; the UI adds each delta once,
 including work from discarded video frames. Video-preset changes and warm reset
 preserve the total; cold boot clears it. A separate machine-local monotonic slot counter timestamps audio capture across
-raster rephasing.
+video-preset changes. Direct/paused preset replacement retains the current
+position modulo the new frame length and its symbol phase; its first incomplete
+capture, if any, stays hidden until a full new frame is available.
 
 One reusable display buffer is transferred at a time; missed presentation frames
 are skipped while emulation continues. The worker integrates beeper and AY on a
@@ -573,8 +590,9 @@ bound each audio transport stage; unavailable buffers drop PCM, never chip event
 FE and AY write capture use preallocated ordinary arrays; reset intervals may
 allocate. FE keeps one shared full-byte time/value history for beeper and border.
 Audio integrates bit-4 transitions; rendering expands colour changes into border
-spans, with no per-pixel FE sampling or dense audio scan. Writes after a slot's
-border sampling point become effective in the next slot, preserving timing.
+spans, with no per-pixel FE sampling or dense audio scan. FE and AY events use the
+same unshifted I/O service time. The selected border colour delay shifts only
+the captured colour spans; beeper and AY synthesis retain their event times.
 The UI retains its reusable canvas ImageData, browser storage and AudioContext;
 a stereo AudioWorklet removes DC at 20 Hz before its bounded playback queue,
 preserving the previous filter response. Filter state carries across PCM blocks

@@ -80,7 +80,7 @@ export const MachineSection: Component = () => {
             <input
               type="checkbox"
               checked={store.turbo()}
-              title="Speed changes on the next nM1 low-to-high transition"
+              title="Speed changes at the next shared falling clock edge"
               onChange={(event) => store.setTurbo(event.currentTarget.checked)}
             />
             <span>Turbo CPU (7 MHz; video clock remains fixed)</span>

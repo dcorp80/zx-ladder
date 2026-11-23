@@ -1,9 +1,17 @@
-import { type Component, createEffect, createMemo } from "solid-js";
+import {
+  type Component,
+  createEffect,
+  createMemo,
+  createUniqueId,
+} from "solid-js";
 import {
   copyRasterViewport,
   rasterViewport,
 } from "../../devices/frameRenderer";
-import { VIDEO_PRESETS } from "../../devices/videoPresets";
+import {
+  MAX_BORDER_SAMPLE_OFFSET_TICKS,
+  VIDEO_PRESETS,
+} from "../../devices/videoPresets";
 import { rasterTiming } from "../../machine/config";
 import { useStore } from "../../store";
 import { SectionFrame } from "../frame";
@@ -133,6 +141,7 @@ const VideoCanvas: Component<{
 
 export const VideoSection: Component = () => {
   const store = useStore();
+  const borderDelayHelpId = createUniqueId();
   const viewport = createMemo(() =>
     rasterViewport(store.videoPreset(), store.showTechnicalFields()),
   );
@@ -214,6 +223,36 @@ export const VideoSection: Component = () => {
             />
             <span>384×304 mode (EFF7 bit 6)</span>
           </label>
+
+          <label class="setting-row">
+            <span>Border colour delay</span>
+            <input
+              type="number"
+              min={-MAX_BORDER_SAMPLE_OFFSET_TICKS}
+              max={MAX_BORDER_SAMPLE_OFFSET_TICKS}
+              step="1"
+              value={
+                store.borderSampleOffset() === "preset"
+                  ? ""
+                  : store.borderSampleOffset()
+              }
+              placeholder={String(store.videoPreset().borderSampleOffsetTicks)}
+              aria-describedby={borderDelayHelpId}
+              onChange={(event) => {
+                const input = event.currentTarget;
+                if (!input.reportValidity()) return;
+                store.setBorderSampleOffset(
+                  input.value === "" ? "preset" : input.valueAsNumber,
+                );
+              }}
+            />
+          </label>
+          <p id={borderDelayHelpId} class="machine-note">
+            Negative pixels move colours earlier; positive pixels move them
+            later. Leave empty for the preset default (
+            {store.videoPreset().borderSampleOffsetTicks} px). CPU and audio
+            timing are unchanged. Run or step a frame to see changes.
+          </p>
 
           <dl class="machine-status" aria-live="polite">
             <div title="Measured emulation FPS, updated every 16 completed frames">

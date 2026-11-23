@@ -1,3 +1,17 @@
+export const MAX_BORDER_SAMPLE_OFFSET_TICKS = 16;
+export type BorderSampleOffset = "preset" | number;
+
+export function isBorderSampleOffset(
+  value: unknown,
+): value is BorderSampleOffset {
+  return (
+    value === "preset" ||
+    (typeof value === "number" &&
+      Number.isInteger(value) &&
+      Math.abs(value) <= MAX_BORDER_SAMPLE_OFFSET_TICKS)
+  );
+}
+
 export interface VideoPreset {
   readonly id: string;
   readonly label: string;
@@ -11,6 +25,8 @@ export interface VideoPreset {
   readonly vAdvance: number;
   /** Delay of combined raw H/V border in 3.5 MHz counter ticks. */
   readonly borderShift: number;
+  /** Signed FE colour presentation offset in 7 MHz slots; audio timing is unchanged. */
+  readonly borderSampleOffsetTicks: number;
   readonly hBorder: readonly [number, number];
   readonly hBlank: readonly [number, number];
   readonly hSync: readonly [number, number];
@@ -34,8 +50,9 @@ export const PENTAGON_VIDEO_PRESET: VideoPreset = Object.freeze({
   vOrigin: 246,
   vAdvance: 64,
   borderShift: 4,
+  borderSampleOffsetTicks: 1,
   hBorder: [32, 128] as const,
-  hBlank: [63, 102] as const,
+  hBlank: [62, 102] as const,
   hSync: [68, 84] as const,
   vPaperEnd: 192,
   vBlank: [240, 256] as const,
@@ -57,6 +74,7 @@ export const LVIV_VIDEO_PRESET: VideoPreset = Object.freeze({
   vOrigin: 244,
   vAdvance: 160,
   borderShift: 4,
+  borderSampleOffsetTicks: 0,
   hBorder: [128, 0] as const,
   hBlank: [152, 200] as const,
   hSync: [160, 176] as const,
@@ -90,6 +108,8 @@ export function validateVideoPreset(p: VideoPreset): void {
   ];
   if (
     ints.some((v) => !Number.isInteger(v)) ||
+    typeof p.borderSampleOffsetTicks !== "number" ||
+    !isBorderSampleOffset(p.borderSampleOffsetTicks) ||
     p.borderShift < 0 ||
     p.borderShift * 2 >= p.pixelsPerFrame ||
     p.width <= 0 ||

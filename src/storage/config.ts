@@ -1,6 +1,11 @@
 import type { AyStereo } from "../audio/mixer";
 import { type KempstonSettings, sanitizeKempston } from "../devices/kempston";
-import { PENTAGON_VIDEO_PRESET, VIDEO_PRESETS } from "../devices/videoPresets";
+import {
+  type BorderSampleOffset,
+  isBorderSampleOffset,
+  PENTAGON_VIDEO_PRESET,
+  VIDEO_PRESETS,
+} from "../devices/videoPresets";
 import { isKeyboardLayout, KEYBOARD_PROFILE_ID } from "../input/keyboardLayout";
 
 export type Theme = "light" | "dark" | "system";
@@ -10,6 +15,7 @@ export interface AppConfig {
   version: 1;
   kempston?: KempstonSettings;
   videoPreset: string;
+  borderSampleOffset: BorderSampleOffset;
   turbo: boolean;
   mode48k: boolean;
   rtcEnabled: boolean;
@@ -47,6 +53,9 @@ export function sanitizeConfig(value: unknown): AppConfig {
     videoPreset:
       VIDEO_PRESETS.find((p) => p.id === config.videoPreset)?.id ??
       PENTAGON_VIDEO_PRESET.id,
+    borderSampleOffset: isBorderSampleOffset(config.borderSampleOffset)
+      ? config.borderSampleOffset
+      : "preset",
     mode48k: typeof config.mode48k === "boolean" ? config.mode48k : false,
     rtcEnabled:
       typeof config.rtcEnabled === "boolean" ? config.rtcEnabled : true,

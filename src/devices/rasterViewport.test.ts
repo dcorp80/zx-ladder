@@ -14,7 +14,7 @@ import {
 const builtins = [
   {
     preset: PENTAGON_VIDEO_PRESET,
-    viewport: { sourceX: 68, sourceY: 10, width: 370, height: 304 },
+    viewport: { sourceX: 68, sourceY: 10, width: 368, height: 304 },
   },
   {
     preset: LVIV_VIDEO_PRESET,
@@ -135,7 +135,7 @@ it("wraps vertically when the raster origin lies inside visible counter lines", 
   expect(rasterViewport(preset, false)).toEqual({
     sourceX: 68,
     sourceY: 256,
-    width: 370,
+    width: 368,
     height: 304,
   });
   expectAllVisibleIncluded(preset);
@@ -152,7 +152,7 @@ it("retains visible rows on both sides of a wrapped horizontal V advance", () =>
   expect(rasterViewport(preset, false)).toEqual({
     sourceX: 140,
     sourceY: 255,
-    width: 370,
+    width: 368,
     height: 305,
   });
   expectAllVisibleIncluded(preset);
@@ -180,7 +180,7 @@ it("includes every visible pixel when custom sync windows split visible spans", 
   expect(rasterViewport(preset, false)).toEqual({
     sourceX: 68,
     sourceY: 10,
-    width: 370,
+    width: 368,
     height: 304,
   });
   expectAllVisibleIncluded(preset);

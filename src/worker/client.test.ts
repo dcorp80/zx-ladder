@@ -498,6 +498,50 @@ it("propagates technical fields while retaining full raster geometry", async () 
   }
 });
 
+it("applies initial and live border delay overrides through the worker without rephasing", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const rom = new Uint8Array(16384);
+  // Repeated border changes make a one-slot presentation difference visible.
+  rom.set([0x3e, 0, 0xd3, 0xfe, 0x3c, 0xe6, 7, 0xc3, 2, 0]);
+  const remote = new WorkerMachine({ rom, borderSampleOffset: 0 });
+  const direct = createMachine({ rom, borderSampleOffset: 0 });
+  const compareFrame = async () => {
+    remote.advanceFrame();
+    direct.advanceFrame();
+    await remote.inspectMemory(0, 0);
+    expect(remote.renderFrame()).toEqual(direct.renderFrame());
+    expect(remote.cpu.regs.pc).toBe(direct.cpu.regs.pc);
+    expect(remote.counters).toEqual(direct.counters);
+    expect(remote.takeElapsedTicks()).toBe(direct.takeElapsedTicks());
+  };
+  try {
+    await compareFrame();
+    await remote.stepPixels(13);
+    direct.advancePixels(13);
+    const before = remote.renderFrame().slice();
+    remote.setBorderSampleOffset(-16);
+    direct.setBorderSampleOffset(-16);
+    await remote.inspectMemory(0, 0);
+    expect(remote.borderSampleOffset).toBe(-16);
+    expect(remote.framePosition).toBe(13);
+    expect(remote.hasFrame).toBe(true);
+    expect(remote.renderFrame()).toEqual(before);
+    await compareFrame();
+    remote.setBorderSampleOffset(16);
+    direct.setBorderSampleOffset(16);
+    remote.setVideoPreset(LVIV_VIDEO_PRESET);
+    direct.setVideoPreset(LVIV_VIDEO_PRESET);
+    await compareFrame();
+    expect(remote.borderSampleOffset).toBe(16);
+    remote.setBorderSampleOffset("preset");
+    direct.setBorderSampleOffset("preset");
+    await compareFrame();
+    expect(remote.borderSampleOffset).toBe("preset");
+  } finally {
+    remote.dispose();
+  }
+});
+
 it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
   "retains the completed $id FLASH phase through state updates and repaints",
   async (preset) => {

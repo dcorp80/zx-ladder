@@ -3,7 +3,7 @@ import { Counter } from "./counters";
 import { createMachine } from "./machine";
 
 it.each([false, true])(
-  "starts the CPU rising edge at the opening raster boundary (turbo=%s)",
+  "starts with only the edges scheduled inside each raster slot (turbo=%s)",
   (cpu7) => {
     const rom = new Uint8Array(16384);
     // EI; HALT; JR back to HALT. IM1 handler writes FE and returns.
@@ -14,19 +14,19 @@ it.each([false, true])(
     expect(m.counters[Counter.cpuEdges]).toBe(0);
     expect(m.cpu.seq.phase).toBe(true); // Next core edge is rising.
     m.advancePixels(1);
-    expect(m.counters[Counter.cpuEdges]).toBe(2);
-    expect(m.cpu.seq.phase).toBe(true); // Opening rise, then final fall.
+    expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 2 : 1);
+    expect(m.cpu.seq.phase).toBe(cpu7); // Normal: rise. Turbo: rise, fall.
     m.advancePixels(1);
-    expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 4 : 3);
-    expect(m.cpu.seq.phase).toBe(cpu7);
+    expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 4 : 2);
+    expect(m.cpu.seq.phase).toBe(true); // Both end slot 1 on a falling edge.
     let writes = 0;
     m.border.setSink((batch) => {
       writes += batch.count;
       if (!cpu7) {
         for (let i = 0; i < batch.count; i++) {
-          // Final-edge writes take effect at the next slot, on the even
-          // pixel boundaries used by the video counter/paper window.
-          expect((batch.origin + batch.time[i]) % 2).toBe(0);
+          // A normal-mode rising edge occurs in an even slot. Its I/O
+          // request is serviced at the head of the following odd slot.
+          expect((batch.origin + batch.time[i]) % 2).toBe(1);
         }
       }
     });

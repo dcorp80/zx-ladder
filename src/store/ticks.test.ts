@@ -25,7 +25,7 @@ it("accumulates actual slots across chunks, presets and reset, clearing only on 
     expect(store.status().ticks).toBe(448 * 320 + 17);
     store.refresh();
     expect(store.status().ticks).toBe(448 * 320 + 17);
-    machine.advancePixels(19); // Unreported work must survive a raster rephase.
+    machine.advancePixels(19); // Unreported work survives a preset replacement.
     store.setVideoPreset("lviv");
     expect(store.status().ticks).toBe(448 * 320 + 36);
     machine.setReset(true);
@@ -34,7 +34,7 @@ it("accumulates actual slots across chunks, presets and reset, clearing only on 
     store.refresh();
     expect(store.status().ticks).toBe(448 * 320 + 59);
     store.stepFrame();
-    expect(store.status().ticks).toBe(448 * 320 + 36 + 448 * 312);
+    expect(store.status().ticks).toBe(448 * 320 + 448 * 312);
     store.coldBoot();
     expect(store.status().ticks).toBe(0);
   } finally {

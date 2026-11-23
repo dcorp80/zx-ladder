@@ -18,6 +18,7 @@ const preset: VideoPreset = {
   vOrigin: 0,
   vAdvance: 0,
   borderShift: 0,
+  borderSampleOffsetTicks: 0,
   hBorder: [0, 2],
   hBlank: [2, 3],
   hSync: [3, 4],
@@ -134,11 +135,16 @@ it("retains nonzero FE and AY timestamps across execution chunks", () => {
       });
   };
   machine.advancePixels(3);
+  // The final edge's request is serviced at the next slot head.
+  expect(
+    machine.border.batch.time.slice(0, machine.border.batch.count),
+  ).toEqual([5]);
+  machine.advancePixels(1);
   expect(
     machine.border.batch.time.slice(0, machine.border.batch.count),
   ).toEqual([5, 8]);
   expect(machine.ay?.batch.time.slice(0, machine.ay.batch.count)).toEqual([6]);
-  expect(machine.takeElapsedTicks()).toBe(8);
+  expect(machine.takeElapsedTicks()).toBe(9);
 });
 
 it("preserves partial-slot state when the late CPU edge throws", () => {
@@ -180,8 +186,8 @@ it("preserves partial-slot state when the late CPU edge throws", () => {
   const window = preset.pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES;
   machine.advancePixels(window - 3);
   expect(machine.takeElapsedTicks()).toBe(window - 2);
-  // The pre-edge HALT sample already happened in the interrupted slot.
-  expect(machine.cpuLoad).toBe(100 * (1 - 1 / window));
+  // HALT asserted on the early edge, after this slot's load sample.
+  expect(machine.cpuLoad).toBe(100);
 });
 
 it("retries INT capture when its callback throws before committing the sample", () => {
@@ -261,8 +267,7 @@ it("matches continuous and fragmented clocks across frame and preset boundaries"
   }
   compare();
 
-  // Replace the video three slots into a symbol. The replacement clock starts
-  // at phase zero rather than inheriting the old clock's five remaining ticks.
+  // Replacing video preserves the master clock's phase within the symbol.
   const samples = machines.map((machine) => {
     expect(machine.framePosition).toBe(3);
     machine.setVideoPreset({ ...preset, id: "replacement", vOrigin: 1 });
@@ -276,15 +281,11 @@ it("matches continuous and fragmented clocks across frame and preset boundaries"
     return positions;
   });
   standard.advanceFrame();
-  for (const count of [1, 2, 5, 7, 1]) {
+  for (const count of [1, 2, 5, 5]) {
     fragmented.advancePixels(count);
     injected.advancePixels(count);
   }
-  expect(samples).toEqual([
-    [0, 8],
-    [0, 8],
-    [0, 8],
-  ]);
+  expect(samples).toEqual([[8], [8], [8]]);
   compare();
 });
 
@@ -316,9 +317,8 @@ it("retains the clock countdown after retrying a partially executed slot", () =>
   };
   const standard = run(false);
   const injected = run(true);
-  // The failed slot consumed a clock tick before its CPU edge threw. Retrying
-  // that slot consumes another tick, so subsequent samples shift one slot.
-  expect(standard.positions).toEqual([0, 7, 15]);
+  // A failed slot does not consume a master tick or shift symbol boundaries.
+  expect(standard.positions).toEqual([0, 8]);
   expect(standard).toEqual(injected);
 });
 

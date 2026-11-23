@@ -270,6 +270,7 @@ export class WorkerEngine {
         mode48k: c.mode48k,
         rtcEnabled: c.rtcEnabled,
         videoPreset: c.preset,
+        borderSampleOffset: c.borderSampleOffset,
         cpu7: c.turbo,
       });
       this.frameBuffer = new Uint8ClampedArray(this.frameBytes());
@@ -325,6 +326,9 @@ export class WorkerEngine {
           if (this.frameBuffer)
             this.frameBuffer = new Uint8ClampedArray(this.frameBytes());
           this.makeLoop();
+          break;
+        case "borderSampleOffset":
+          m.setBorderSampleOffset(c.value);
           break;
         case "border":
           this.border = c.value;

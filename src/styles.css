@@ -512,12 +512,21 @@ h1 {
   color: var(--fg);
 }
 
-.setting-row select {
-  min-width: 190px;
+.setting-row select,
+.setting-row input[type="number"] {
   padding: 5px 7px;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--surface);
+  color: var(--fg);
+}
+
+.setting-row select {
+  min-width: 190px;
+}
+
+.setting-row input[type="number"] {
+  width: 6rem;
 }
 
 .setting-check {

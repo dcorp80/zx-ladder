@@ -89,10 +89,15 @@ it.each([false, true])(
       }),
     );
     let frames = 0;
+    let previousColor = 0;
     const verifyFrame = () => {
-      expect(reconstructed.map((value) => value & 7)).toEqual(
-        Array.from(m.video.completed.border),
-      );
+      const raw = reconstructed.map((value) => value & 7);
+      const displayed =
+        m.videoPreset.borderSampleOffsetTicks === 1
+          ? [previousColor, ...raw.slice(0, -1)]
+          : raw;
+      expect(Array.from(m.video.completed.border)).toEqual(displayed);
+      previousColor = raw.at(-1) ?? previousColor;
       reconstructed = [];
       frames++;
     };
@@ -113,19 +118,31 @@ it.each([false, true])(
   },
 );
 
-it.each([0, 1])(
-  "timestamps turbo writes at the effective border sample (edge=%i)",
-  (writeEdge) => {
-    const m = createMachine({ rom: new Uint8Array(16384), cpu7: true });
+it.each([
+  { cpu7: false, writeEdge: 0, serviceSlot: 1 },
+  { cpu7: true, writeEdge: 0, serviceSlot: 0 },
+  { cpu7: true, writeEdge: 1, serviceSlot: 1 },
+])(
+  "timestamps FE and AY at the same I/O service slot (turbo=$cpu7, edge=$writeEdge)",
+  ({ cpu7, writeEdge, serviceSlot }) => {
+    const m = createMachine({ rom: new Uint8Array(16384), cpu7 });
     Object.assign(m.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
     let edge = 0;
     m.cpu.clockEdge = () => {
       if (edge++ === writeEdge)
-        Object.assign(m.cpu.bus, { nWR: 0, nIORQ: 0, addr: 0xfe, data: 0x17 });
+        // This even AY data alias also writes FE.
+        Object.assign(m.cpu.bus, {
+          nWR: 0,
+          nIORQ: 0,
+          addr: 0x8000,
+          data: 0x17,
+        });
     };
     m.advancePixels(2);
     expect(m.border.batch.count).toBe(1);
-    expect(m.border.batch.time[0]).toBe(writeEdge);
+    expect(m.ay.batch.count).toBe(1);
+    expect(m.border.batch.time[0]).toBe(serviceSlot);
+    expect(m.ay.batch.time[0]).toBe(serviceSlot);
   },
 );
 

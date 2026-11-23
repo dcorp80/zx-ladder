@@ -16,6 +16,9 @@ import { BankedMemory } from "../devices/memory";
 import { PortFeInputDevice } from "../devices/portFeInput";
 import { type RasterVideo, TimedVideo } from "../devices/video";
 import {
+  type BorderSampleOffset,
+  isBorderSampleOffset,
+  MAX_BORDER_SAMPLE_OFFSET_TICKS,
   PENTAGON_VIDEO_PRESET,
   type VideoPreset,
   validateVideoPreset,
@@ -41,6 +44,7 @@ export interface MachineOptions {
   mode48k?: boolean;
   rtcEnabled?: boolean;
   videoPreset?: VideoPreset;
+  borderSampleOffset?: BorderSampleOffset;
   devices?: readonly Device[];
   videoFactory?: (videoPreset: VideoPreset) => RasterVideo;
   showTechnicalFields?: boolean;
@@ -67,27 +71,99 @@ export class Machine implements ClockContext {
   readonly ay: AyDevice;
   readonly aySynth: AySynth;
   private readonly mixer: SoundMixer;
-  private feWriteDelay = 0;
   private borderFrameOffset = 0;
+  private borderSampleOffsetPreference: BorderSampleOffset;
+  get borderSampleOffset(): BorderSampleOffset {
+    return this.borderSampleOffsetPreference;
+  }
+  setBorderSampleOffset(value: BorderSampleOffset): void {
+    if (!isBorderSampleOffset(value))
+      throw new RangeError("Invalid border colour delay");
+    if (value === this.borderSampleOffsetPreference) return;
+    // Finish elapsed samples with their old delay before changing presentation.
+    this.flushAudio();
+    this.borderSampleOffsetPreference = value;
+  }
+  /** Raw elapsed colours, independent of the selected presentation offset. */
+  private readonly borderHistory = new Uint8Array(
+    MAX_BORDER_SAMPLE_OFFSET_TICKS,
+  );
+  private borderCapturedEnd = 0;
+  private borderOutputTail = 0;
+  private captureBorderOutput(start: number, end: number, color: number): void {
+    start = Math.max(start, this.borderCapturedEnd);
+    end = Math.min(end, this.videoPreset.pixelsPerFrame);
+    if (end <= start) return;
+    // Live offset changes affect only positions that have not been captured.
+    if (start > this.borderCapturedEnd)
+      this.video.captureBorderSpan(
+        this.borderCapturedEnd,
+        start,
+        this.borderOutputTail,
+      );
+    this.video.captureBorderSpan(start, end, color);
+    this.borderCapturedEnd = end;
+    this.borderOutputTail = color;
+  }
   private readonly consumeFe = (batch: FeBatch) => {
     let start = 0;
     let value = batch.initialValue & 7;
     const offset = this.borderFrameOffset;
+    const delay =
+      this.borderSampleOffsetPreference === "preset"
+        ? this.videoPreset.borderSampleOffsetTicks
+        : this.borderSampleOffsetPreference;
+    // Coalesce the history prefix with the first batch span when colours match.
+    let pendingStart = 0,
+      pendingEnd = 0,
+      pendingColor = 0;
+    const emit = (from: number, to: number, color: number) => {
+      if (to <= from) return;
+      if (
+        pendingEnd > pendingStart &&
+        pendingEnd === from &&
+        pendingColor === color
+      )
+        pendingEnd = to;
+      else {
+        this.captureBorderOutput(pendingStart, pendingEnd, pendingColor);
+        pendingStart = from;
+        pendingEnd = to;
+        pendingColor = color;
+      }
+    };
+    const history = this.borderHistory;
+    const historySize = history.length;
+    for (let i = 0; i < Math.min(delay, batch.duration); i++)
+      emit(offset + i, offset + i + 1, history[historySize - delay + i]);
+    if (batch.duration > 0 && batch.duration < historySize)
+      history.copyWithin(0, batch.duration);
+    const capture = (end: number) => {
+      if (end <= start) return;
+      emit(
+        offset + start + delay,
+        offset + Math.min(end + delay, batch.duration),
+        value,
+      );
+      // Endpoint writes and empty flushes do not enter elapsed history.
+      const historyStart = Math.max(0, historySize - batch.duration + start);
+      const historyEnd = Math.min(
+        historySize,
+        historySize - batch.duration + end,
+      );
+      if (historyEnd > historyStart)
+        history.fill(value, historyStart, historyEnd);
+    };
     for (let i = 0; i < batch.count; i++) {
       const color = batch.value[i] & 7;
       if (color === value) continue;
       const end = batch.time[i];
-      if (end > start)
-        this.video.captureBorderSpan(offset + start, offset + end, value);
+      capture(end);
       start = end;
       value = color;
     }
-    if (batch.duration > start)
-      this.video.captureBorderSpan(
-        offset + start,
-        offset + batch.duration,
-        value,
-      );
+    capture(batch.duration);
+    this.captureBorderOutput(pendingStart, pendingEnd, pendingColor);
     this.borderFrameOffset += batch.duration;
     this.mixer.consume(batch);
   };
@@ -180,12 +256,12 @@ export class Machine implements ClockContext {
   cpuLoad: number | null = null;
   private requestedTurbo: boolean;
   private mode48k: boolean;
-  private coldClock = true;
+  private partialFrame = false;
+  private frameReady = false;
   private resetHeld = false;
   private resetHalfCycles = 0;
   private previousMreq: 0 | 1 | undefined = 1;
-  private readValue = 255;
-  private readActive = false;
+  private previousIorq: 0 | 1 | undefined = 1;
   private interruptRemaining = 0;
   private readonly extraDevices: readonly Device[];
   private readonly defaultVideoFactory: boolean;
@@ -215,6 +291,9 @@ export class Machine implements ClockContext {
   constructor(options: MachineOptions) {
     this.videoPreset = options.videoPreset ?? PENTAGON_VIDEO_PRESET;
     validateVideoPreset(this.videoPreset);
+    this.borderSampleOffsetPreference = options.borderSampleOffset ?? "preset";
+    if (!isBorderSampleOffset(this.borderSampleOffsetPreference))
+      throw new RangeError("Invalid border colour delay");
     this.timing = rasterTiming(this.videoPreset);
     this.extraDevices = options.devices ?? [];
     this.defaultVideoFactory = options.videoFactory === undefined;
@@ -276,7 +355,7 @@ export class Machine implements ClockContext {
     this.border = new BorderDevice(
       this.config.borderPort.mask,
       this.config.borderPort.value,
-      () => this.elapsedTicks + this.feWriteDelay,
+      () => this.elapsedTicks,
     );
     this.video = this.videoFactory(this.videoPreset);
     this.configureVideo(this.video);
@@ -299,8 +378,9 @@ export class Machine implements ClockContext {
       remaining: h.phase,
       tick: h.tick,
     }));
-    this.counters[Counter.h] = this.videoPreset.hOrigin;
-    this.counters[Counter.v] = this.videoPreset.vOrigin;
+    this.counters[Counter.h] =
+      this.video.hPositions[this.framePosition % this.videoPreset.width];
+    this.counters[Counter.v] = this.video.vPositions[this.framePosition >>> 3];
     // A fresh core starts at PC=0 in its reset architectural state.
     // Cold boot reconstructs the core and all devices instead of patching registers.
     this.cpu.bus.nRESET = 1;
@@ -308,9 +388,10 @@ export class Machine implements ClockContext {
     this.cpu.bus.nBUSRQ = 1;
     this.cpu.bus.nINT = 1;
   }
-  /** Rephase the raster without replacing CPU, RAM, or memory arbitration state. */
+  /** Replace raster geometry while preserving the running clock phase. */
   setVideoPreset(preset: VideoPreset): void {
     validateVideoPreset(preset);
+    const position = this.framePosition % preset.pixelsPerFrame;
     const video = this.videoFactory(preset);
     video.extendedMode = this.video.extendedMode;
     this.configureVideo(video);
@@ -331,27 +412,32 @@ export class Machine implements ClockContext {
       (h) =>
         this.clocks.find((old) => old.tick === h.tick) ?? {
           divider: h.divider,
-          remaining: h.phase,
+          remaining: video.clock?.includes(h)
+            ? (h.phase - (position % h.divider) + h.divider) % h.divider
+            : h.phase,
           tick: h.tick,
         },
     );
     this.flushAudio();
-    this.borderFrameOffset = 0;
+    this.borderFrameOffset = position;
+    this.borderCapturedEnd = position;
     this.videoPreset = preset;
     this.timing = rasterTiming(preset);
     this.video = video;
     this.updateInterruptPosition();
     this.bus = bus;
     this.clocks = clocks;
-    this.framePosition = 0;
+    this.framePosition = position;
+    this.partialFrame = position !== 0;
+    this.frameReady = false;
     this.sampledInterrupt = false;
     this.haltedSlots = 0;
     this.loadSampleFrames = 0;
     this.cpuLoad = null;
     this.interruptRemaining = 0;
     this.cpu.bus.nINT = 1;
-    this.counters[Counter.h] = preset.hOrigin;
-    this.counters[Counter.v] = preset.vOrigin;
+    this.counters[Counter.h] = video.hPositions[position % preset.width];
+    this.counters[Counter.v] = video.vPositions[position >>> 3];
   }
 
   get frameCount(): number {
@@ -361,7 +447,7 @@ export class Machine implements ClockContext {
     return this.turbo;
   }
   get hasFrame(): boolean {
-    return this.video.hasFrame;
+    return this.frameReady && this.video.hasFrame;
   }
   /** Resolve counter wiring once, including V advance within a raster line. */
   private positionForCounter(line: number, x: number): number {
@@ -395,19 +481,6 @@ export class Machine implements ClockContext {
     this.requestedTurbo = enabled;
   }
 
-  /** Continuous read pin resolution, without taking an extra memory slot. */
-  private resolveInputs(): void {
-    const b = this.cpu.bus;
-    if (this.readActive && b.nMREQ === 0 && b.nRD === 0)
-      b.data = this.readValue;
-    if (b.nIORQ === 0) {
-      if (b.nM1 === 0) {
-        b.data = 255;
-        this.interruptRemaining = 0;
-        b.nINT = 1;
-      }
-    }
-  }
   /** A press asserts immediately; even a brief tap spans six CPU edges. */
   setReset(pressed: boolean): void {
     this.applyReset(pressed, true);
@@ -528,43 +601,41 @@ export class Machine implements ClockContext {
       throw new Error("This ROM is not supported by the flash tape loader.");
   }
 
-  private cpuEdge(afterBorder: boolean): void {
-    this.resolveInputs();
+  /** Service a newly asserted request at its memory-slot sampling phase. */
+  private serviceIorq(): void {
     const b = this.cpu.bus;
-    const previousM1 = b.nM1;
-    const previousIorq = b.nIORQ;
+    const request = this.previousIorq === 1 && b.nIORQ === 0;
+    this.previousIorq = b.nIORQ;
+    if (!request) return;
+    if (b.nM1 === 0) {
+      b.data = 255;
+      this.interruptRemaining = 0;
+      b.nINT = 1;
+      return;
+    } else if (b.addr !== undefined) {
+      if (b.nRD === 0) {
+        this.kempston.observeRead(b.addr);
+        b.data = this.bus.readIo(b.addr);
+      } else if (b.nWR === 0 && b.data !== undefined)
+        this.bus.writeIo(b.addr, b.data);
+    }
+  }
+
+  private cpuEdge(): void {
+    const b = this.cpu.bus;
+
     this.cpu.clockEdge();
-    // Latch every ordinary port read/write once on nIORQ assertion.
-    // Keep this before reset release and in the slot that produced the edge.
-    if (
-      previousIorq === 1 &&
-      b.nIORQ === 0 &&
-      b.nM1 === 1 &&
-      b.nRESET === 1 &&
-      b.nBUSACK === 1 &&
-      b.addr !== undefined
-    ) {
-      // FE takes effect at its next raster sample. AY retains the I/O edge tick.
-      this.feWriteDelay = afterBorder ? 1 : 0;
-      try {
-        if (b.nRD === 0) {
-          this.kempston.observeRead(b.addr);
-          b.data = this.bus.readIo(b.addr);
-        } else if (b.nWR === 0 && b.data !== undefined)
-          this.bus.writeIo(b.addr, b.data);
-      } finally {
-        this.feWriteDelay = 0;
+    // A request produced under reset must not leak into the next slot after
+    // the stretched reset is released below.
+    if (b.nRESET === 0) {
+      this.previousIorq = b.nIORQ;
+      if (this.resetHalfCycles > 0) this.resetHalfCycles--;
+      if (!this.resetHeld && this.resetHalfCycles === 0) {
+        b.nRESET = 1;
+        this.ay.setReset(false);
       }
     }
-    // Latch the requested divider on M1 deassertion. The current pixel slot
-    // finishes its scheduled edges; the next slot uses the new divider.
-    if (previousM1 === 0 && this.cpu.bus.nM1 === 1)
-      this.turbo = this.requestedTurbo;
-    if (this.resetHalfCycles > 0) this.resetHalfCycles--;
-    if (!this.resetHeld && this.resetHalfCycles === 0 && b.nRESET === 0) {
-      b.nRESET = 1;
-      this.ay.setReset(false);
-    }
+
     this.counters[Counter.cpuEdges]++;
   }
 
@@ -597,45 +668,39 @@ export class Machine implements ClockContext {
     let position = this.framePosition;
     let symbolClockRemaining = symbolClock?.remaining ?? 0;
     try {
-      if (count > 0 && this.coldClock) {
-        this.coldClock = false;
-        // The core's first edge is rising. At 3.5 MHz it belongs to the
-        // opening boundary of slot zero; the final edge is then falling.
-        // Turbo already supplies that opening edge in the slot loop.
-        if (!this.turbo) this.cpuEdge(false);
-      }
       while (count > 0) {
+        const turbo = this.turbo;
         const symbolIndex = position >>> 3;
         counters[Counter.h] = hPositions[position % width];
         counters[Counter.v] = vPositions[symbolIndex];
         if (position === interruptPosition) this.interruptRemaining = width;
-        if (position === flashPosition) counters[Counter.flash]++;
         this.cpu.bus.nINT = this.interruptRemaining > 0 ? 0 : 1;
         if (symbolClock) {
           if (symbolClockRemaining === 0) {
+            if (position === flashPosition) counters[Counter.flash]++;
             symbolClock.tick(this);
             symbolClockRemaining = 8;
           }
-          symbolClockRemaining--;
         } else {
+          if (position === flashPosition) counters[Counter.flash]++;
           for (const hook of clocks) {
             if (hook.remaining === 0) {
               hook.tick(this);
               hook.remaining = hook.divider;
             }
-            hook.remaining--;
           }
         }
 
+        this.serviceIorq();
         const b = this.cpu.bus;
         const request =
           this.previousMreq === 1 && b.nMREQ === 0 && b.nRFSH === 1;
-        if (b.nMREQ !== 0) this.readActive = false;
         if (request && b.addr !== undefined) {
           if (b.nRD === 0) {
             const opcode = b.nM1 === 0;
-            if (opcode && b.nRESET === 1 && b.nBUSACK === 1) {
+            if (opcode) {
               const before = this.disk.dosEnabled;
+
               if (
                 (b.addr & 0xff00) === 0x3d00 &&
                 (!this.memory.expanded || this.mcu.latch & 16)
@@ -658,21 +723,22 @@ export class Machine implements ClockContext {
                 this.capsLock.reset();
               }
               this.dos.fetchRam(b.addr, true);
+              if (!this.dosEnabled)
+                if (b.addr === 0x10a8) {
+                  this.dos.basicReady();
+                  this.capsLock.keyboardPoll();
+                } else if (
+                  b.addr === 0x0805 &&
+                  this.diskTape.blockCount === 2 &&
+                  this.diskTape.successfullyLoaded
+                )
+                  // 128K ROM data return: reserve DOS workspace after its bootstrap.
+                  this.dos.basicReady();
             }
-            if (!this.dosEnabled && b.addr === 0x10a8 && opcode) {
-              this.dos.basicReady();
-              this.capsLock.keyboardPoll();
-            }
-            if (
-              !this.dosEnabled &&
-              opcode &&
-              b.addr === 0x0805 &&
-              this.diskTape.status === "Block 2/2 loaded; end of tape."
-            )
-              this.dos.basicReady();
+
             if (this.diskTapeActive && this.diskTape.complete)
               this.diskTapeActive = false;
-            this.readValue =
+            b.data =
               this.dos.read(b.addr, opcode, this.cpu) ??
               (!this.dosEnabled
                 ? (this.diskTapeActive ? this.diskTape : this.tape).read(
@@ -682,27 +748,33 @@ export class Machine implements ClockContext {
                   )
                 : undefined) ??
               bus.readMemory(b.addr);
-            this.readActive = true;
-            b.data = this.readValue;
           } else if (b.nRD === 1 && b.data !== undefined) {
             bus.writeMemory(b.addr, b.data);
-            this.readActive = false;
           }
           video.cpuAccess();
         } else video.fetch(videoMemory, symbolIndex);
 
         // Observe before the CPU edges: their request is serviced next slot.
         this.previousMreq = b.nMREQ;
-        if (this.turbo) this.cpuEdge(false);
-        this.resolveInputs();
-        // Retain the former per-pixel sampling phase, including turbo ACKs.
+        if (b.nHALT === 0) this.haltedSlots++;
+        if (turbo) {
+          this.cpuEdge();
+          // M1 can release MREQ on this rising edge before refresh asserts it
+          // again on the final falling edge. Retain that intervening high.
+          this.previousMreq = b.nMREQ;
+          this.serviceIorq();
+        }
         const interrupt = this.cpu.bus.nINT === 0;
         if (interrupt !== this.sampledInterrupt) {
           video.captureInterrupt(position, interrupt);
           this.sampledInterrupt = interrupt;
         }
-        if (this.cpu.bus.nHALT === 0) this.haltedSlots++;
-        this.cpuEdge(true);
+        this.cpuEdge();
+        // Both fixed dividers fall at the end of odd memory slots. Switching
+        // here preserves rising/falling alignment without inserting an edge.
+        if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
+        if (symbolClock) symbolClockRemaining--;
+        else for (const hook of clocks) hook.remaining--;
         if (this.interruptRemaining > 0) this.interruptRemaining--;
         position++;
         this.elapsedTicks++;
@@ -710,16 +782,31 @@ export class Machine implements ClockContext {
         count--;
         if (position === pixelsPerFrame) {
           position = this.framePosition = 0;
-          if (++this.loadSampleFrames === CPU_LOAD_SAMPLE_FRAMES) {
-            this.cpuLoad =
-              100 *
-              (1 -
-                this.haltedSlots / (pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES));
+          if (this.partialFrame) {
+            this.partialFrame = false;
             this.haltedSlots = 0;
             this.loadSampleFrames = 0;
+          } else {
+            this.frameReady = true;
+            if (++this.loadSampleFrames === CPU_LOAD_SAMPLE_FRAMES) {
+              this.cpuLoad =
+                100 *
+                (1 -
+                  this.haltedSlots / (pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES));
+              this.haltedSlots = 0;
+              this.loadSampleFrames = 0;
+            }
           }
           this.flushAudio();
+          // Advancing colour needs future samples at the frame tail. Hold the
+          // final elapsed colour there; both built-in presets blank this seam.
+          this.captureBorderOutput(
+            this.borderCapturedEnd,
+            pixelsPerFrame,
+            this.borderHistory[MAX_BORDER_SAMPLE_OFFSET_TICKS - 1],
+          );
           this.borderFrameOffset = 0;
+          this.borderCapturedEnd = 0;
           video.finishFrame();
           this.keyboard.advanceFrame();
           if (!this.dosEnabled)
@@ -731,8 +818,8 @@ export class Machine implements ClockContext {
       }
       return this.frameCount - framesBefore;
     } catch (cause) {
-      // Retrying a partial slot can shift the retained capture-clock phase.
-      // Resume full reads until replacing/rephasing the video device.
+      // A failed slot may already have changed the fetch latches. Resume full
+      // reads until replacing the video device, while retaining clock phase.
       video.setReadSuppressionAllowed?.(false);
       throw cause;
     } finally {

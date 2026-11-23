@@ -39,6 +39,33 @@ function fixture(loading = true, length = 3) {
 }
 const bytes = new Uint8Array([5, 0, 255, 1, 2, 3, 255]);
 
+it.each(["seek", "reset", "cancel", "eject", "mount"])(
+  "tracks successful tape completion independently of display text and clears it on %s",
+  (action) => {
+    const m = createMachine({ rom: fixture() });
+    expect(m.tape.blockCount).toBe(0);
+    m.tape.status = "Block 2/2 loaded; end of tape.";
+    expect(m.tape.successfullyLoaded).toBe(false);
+    m.loadTape(bytes, "test.tap");
+    for (let i = 0; i < 1000 && m.tapeState.cursor === 0; i++)
+      m.advancePixels(1);
+    expect(m.tape.successfullyLoaded).toBe(true);
+    // Completion is visible at the ROM result, before its return overlay finishes.
+    expect(m.tape.complete).toBe(false);
+    m.advancePixels(1000);
+    m.tape.status = "Display text changed";
+    m.tape.romChanged();
+    expect(m.tape.blockCount).toBe(1);
+    expect(m.tape.successfullyLoaded).toBe(true);
+    if (action === "seek") m.seekTape(1);
+    else if (action === "reset") m.tape.reset();
+    else if (action === "cancel") m.tape.cancel();
+    else if (action === "eject") m.ejectTape();
+    else m.mountTape(bytes, "replacement.tap");
+    expect(m.tape.successfullyLoaded).toBe(false);
+  },
+);
+
 function paired48Rom() {
   const rom = new Uint8Array(32768).fill(0xff);
   rom.set(new Uint8Array(readFileSync("public/roms/48.rom")), 16384);
@@ -55,6 +82,8 @@ it("resets and loads through a supported ROM1 when ROM0 is empty", () => {
     m.advanceFrame();
   expect(m.memory.read(0x8000)).toBe(42);
   expect(m.tape.status).toBe("Block 2/2 loaded; end of tape.");
+  expect(m.tape.blockCount).toBe(2);
+  expect(m.tape.successfullyLoaded).toBe(true);
   expect(m.mcu.latch).toBe(0x30);
 }, 30000);
 
@@ -229,6 +258,7 @@ it.each(["checksum", "flag", "long"])(
     m.advancePixels(10000);
     expect(m.memory.read(0x9000) & 1).toBe(0);
     expect(m.cpu.snapshot().sp).toBe(0xff00);
+    expect(m.tape.successfullyLoaded).toBe(false);
     if (kind === "flag") expect(m.memory.read(0x8000)).toBe(255);
   },
 );

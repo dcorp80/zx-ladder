@@ -154,7 +154,11 @@ it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
       const canvas = view.getByRole("img", { name: "ZX Spectrum full raster" });
       expect(canvas).toHaveAttribute("width", String(preset.width));
       expect(canvas).toHaveAttribute("height", String(preset.height));
-      expect(view.getByText(/Run or step a frame/)).toBeInTheDocument();
+      expect(
+        view.getByText(
+          "Run or step a frame to display the selected video preset.",
+        ),
+      ).toBeInTheDocument();
       store.stepFrame();
       await waitFor(() => expect(putImageData).toHaveBeenCalledTimes(1));
       const full = putImageData.mock.calls[0][0] as ImageData;

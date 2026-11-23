@@ -5,9 +5,9 @@ it.each([false, true])(
   "latches each IN/INIR once on IORQ; holds data through WAIT (turbo=%s)",
   (cpu7) => {
     const rom = new Uint8Array(16384);
-    // IN A,(DF); LD (9000),A; LD BC,02DF; LD HL,9001; INIR; HALT
+    // IN A,(FB); LD (9000),A; LD BC,02FB; LD HL,9001; INIR; HALT
     rom.set([
-      0xdb, 0xdf, 0x32, 0, 0x90, 0x01, 0xdf, 2, 0x21, 1, 0x90, 0xed, 0xb2, 0x76,
+      0xdb, 0xfb, 0x32, 0, 0x90, 0x01, 0xfb, 2, 0x21, 1, 0x90, 0xed, 0xb2, 0x76,
     ]);
     let reads = 0;
     const m = createMachine({
@@ -16,11 +16,12 @@ it.each([false, true])(
       devices: [
         {
           id: "fifo",
-          io: [{ lowMask: 255, lowValue: 0xdf, read: () => ++reads }],
+          io: [{ lowMask: 255, lowValue: 0xfb, read: () => ++reads }],
         },
       ],
     });
-    while (!reads) m.advancePixels(1);
+    for (let slot = 0; !reads && slot < 200; slot++) m.advancePixels(1);
+    expect(reads).toBe(1);
     m.cpu.bus.nWAIT = 0;
     m.advancePixels(90);
     expect(reads).toBe(1);

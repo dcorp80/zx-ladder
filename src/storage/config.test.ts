@@ -12,6 +12,8 @@ it("restores configuration and the saved ROM paused", async () => {
   const first = await createAppStore(deps);
   expect(first.theme()).toBe("system");
   expect(first.videoPreset().id).toBe("pentagon");
+  expect(first.borderSampleOffset()).toBe("preset");
+  first.setBorderSampleOffset(0);
   expect(first.showTechnicalFields()).toBe(false);
   expect(first.jumpToScreen()).toBe(true);
   first.setJumpToScreen(false);
@@ -28,6 +30,8 @@ it("restores configuration and the saved ROM paused", async () => {
   const fresh = await createAppStore(deps);
   try {
     expect(fresh.videoPreset().id).toBe("lviv");
+    expect(fresh.borderSampleOffset()).toBe(0);
+    expect(fresh.machine()?.borderSampleOffset).toBe(0);
     expect(fresh.machine()?.height).toBe(312);
     expect(fresh.machine()?.cpu7).toBe(true);
     expect(fresh.mode48k()).toBe(true);
@@ -59,6 +63,30 @@ it("validates persisted fields, malformed JSON, and future configuration version
   const defaults = sanitizeConfig(null);
   expect(defaults.theme).toBe("system");
   expect(defaults.videoPreset).toBe("pentagon");
+  expect(defaults.borderSampleOffset).toBe("preset");
+  for (const value of ["preset", 0, 1, -16, 16]) {
+    expect(
+      sanitizeConfig({ version: 1, borderSampleOffset: value })
+        .borderSampleOffset,
+    ).toBe(value);
+  }
+  for (const value of [
+    undefined,
+    null,
+    false,
+    "0",
+    "1",
+    -17,
+    17,
+    -255,
+    255,
+    0.5,
+  ]) {
+    expect(
+      sanitizeConfig({ version: 1, borderSampleOffset: value })
+        .borderSampleOffset,
+    ).toBe("preset");
+  }
   expect(defaults.showTechnicalFields).toBe(false);
   expect(defaults.jumpToScreen).toBe(true);
   expect(defaults.mode48k).toBe(false);

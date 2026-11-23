@@ -104,8 +104,8 @@ it.each([false, true])(
     expect(m.cpu.snapshot().main.a).toBe(42);
     expect(m.border.color).toBe(2);
     expect(m.cpu.bus.nHALT).toBe(0);
-    // Normal cold start includes the rising edge at the opening boundary.
-    expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 400 : 201);
+    // No extra edge is inserted before slot zero.
+    expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 400 : 200);
   },
 );
 
@@ -238,11 +238,33 @@ it.each([false, true])(
     m.setReset(true);
     m.setReset(false);
     expect(m.cpu.bus.nRESET).toBe(0);
-    m.advancePixels(cpu7 ? 3 : 5);
+    m.advancePixels(cpu7 ? 3 : 6);
     expect(levels).toEqual([0, 0, 0, 0, 0, 0]);
     expect(m.cpu.bus.nRESET).toBe(1);
     m.advancePixels(1);
     expect(levels.slice(6).every((level) => level === 1)).toBe(true);
+  },
+);
+
+it.each([false, true])(
+  "keeps the six-edge reset minimum regardless of release time (turbo=%s)",
+  (cpu7) => {
+    for (let heldSlots = 0; heldSlots <= 7; heldSlots++) {
+      const m = createMachine({ rom: rom(), cpu7 });
+      const levels: (number | undefined)[] = [];
+      m.cpu.clockEdge = () => {
+        levels.push(m.cpu.bus.nRESET);
+      };
+      m.setReset(true);
+      m.advancePixels(heldSlots);
+      m.setReset(false);
+      m.advancePixels(7);
+      const resetEdges = Math.max(6, heldSlots * (cpu7 ? 2 : 1));
+      expect(levels.slice(0, resetEdges)).toEqual(Array(resetEdges).fill(0));
+      expect(levels.slice(resetEdges).every((level) => level === 1)).toBe(true);
+      expect(m.cpu.bus.nRESET).toBe(1);
+      expect(m.ay.inReset).toBe(false);
+    }
   },
 );
 
@@ -329,9 +351,9 @@ describe("Lviv video on the same machine", () => {
     expect(m.border.color).toBe(5);
     expect(m.cpu7).toBe(true);
     expect(m.timing.pixelHz).toBe(7_000_000);
-    expect(m.framePosition).toBe(0);
+    expect(m.framePosition).toBe(99);
     m.advanceFrame();
-    expect(m.counters[Counter.cpuEdges] - clocks).toBe(2 * 448 * 312);
+    expect(m.counters[Counter.cpuEdges] - clocks).toBe(2 * (448 * 312 - 99));
     expect(m.renderFrame().length).toBe(448 * 312 * 4);
     expect(m.cpu.bus.nHALT).toBe(0);
     m.setVideoPreset(PENTAGON_VIDEO_PRESET);
@@ -341,28 +363,32 @@ describe("Lviv video on the same machine", () => {
 });
 
 it.each([false, true])(
-  "latches live turbo only on nM1 deassertion (initial turbo=%s)",
+  "latches live turbo after the shared odd-slot falling edge (initial turbo=%s)",
   (initial) => {
     const m = createMachine({ rom: rom(), cpu7: initial });
-    m.cpu.clockEdge = () => {};
-    m.setTurbo(!initial);
-    m.advancePixels(10); // M1 is high: its level alone must not switch speed.
-    expect(m.cpu7).toBe(initial);
-    m.cpu.bus.nM1 = 0;
-    m.advancePixels(10);
-    expect(m.cpu7).toBe(initial);
-    const before = m.counters[Counter.cpuEdges];
+    const levels: boolean[] = [];
+    const clock = m.cpu.clockEdge.bind(m.cpu);
     m.cpu.clockEdge = () => {
-      m.cpu.bus.nM1 = 1;
+      levels.push(m.cpu.seq.phase);
+      clock();
     };
-    m.advancePixels(1);
+    m.setTurbo(!initial);
+    m.advancePixels(1); // Even slot: keep its complete old-mode schedule.
+    expect(m.cpu7).toBe(initial);
+    expect(levels).toEqual(initial ? [true, false] : [true]);
+    m.advancePixels(1); // Odd slot's falling edge is shared by both clocks.
     expect(m.cpu7).toBe(!initial);
-    expect(m.counters[Counter.cpuEdges] - before).toBe(initial ? 2 : 1);
-    m.advancePixels(10);
-    expect(m.counters[Counter.cpuEdges] - before).toBe(
-      (initial ? 2 : 1) + (initial ? 10 : 20),
+    expect(levels).toEqual(
+      initial ? [true, false, true, false] : [true, false],
     );
-    expect(m.takeElapsedTicks()).toBe(31);
+    const before = m.counters[Counter.cpuEdges];
+    levels.length = 0;
+    m.advancePixels(2);
+    expect(levels).toEqual(
+      initial ? [true, false] : [true, false, true, false],
+    );
+    expect(m.counters[Counter.cpuEdges] - before).toBe(initial ? 2 : 4);
+    expect(m.takeElapsedTicks()).toBe(4);
   },
 );
 
@@ -511,16 +537,27 @@ it("clips carried INT pulses into separate intervals at both ends of a frame", (
     expect([...rgba.slice(c * 4, c * 4 + 4)]).not.toEqual([255, 96, 0, 255]);
 });
 
-it("captures no INT pixel when turbo acknowledges between its two CPU edges", () => {
+it("services turbo interrupt acknowledge at the next slot head", () => {
   const m = createMachine({ rom: rom(), cpu7: true });
   m.cpu.clockEdge = () => {};
-  m.advancePixels(314 * 448 - 8);
+  const start = 314 * 448 - 8;
+  m.advancePixels(start);
+  let edge = 0;
   m.cpu.clockEdge = () => {
-    m.cpu.bus.nIORQ = 0;
-    m.cpu.bus.nM1 = 0;
+    // The installed core asserts ACK on a falling edge.
+    if (edge++ === 1) Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
   };
+  m.advancePixels(1);
+  expect(m.cpu.bus.nINT).toBe(0);
+  m.advancePixels(1);
+  expect(m.cpu.bus.nINT).toBe(1);
+  expect(m.cpu.bus.data).toBe(255);
   m.advanceFrame();
-  expect(m.video.completed.interruptCount).toBe(0);
+  expect(m.video.completed.interruptCount).toBe(1);
+  expect(m.video.completed.interrupts[0]).toEqual({
+    start,
+    endExclusive: start + 1,
+  });
 });
 
 it.each([false, true])(
@@ -550,6 +587,9 @@ it.each([false, true])(
     m.setVideoPreset(LVIV_VIDEO_PRESET);
     expect(m.cpuLoad).toBeNull();
     m.cpu.bus.nHALT = 1;
+    // The replacement starts mid-frame; exclude its initial partial interval.
+    m.advanceFrame();
+    expect(m.cpuLoad).toBeNull();
     m.advancePixels(
       LVIV_VIDEO_PRESET.pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES - 1,
     );

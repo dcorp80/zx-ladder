@@ -15,6 +15,8 @@ import type { KempstonInput } from "../devices/kempston";
 import { KeyboardDevice, type SpectrumKey } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
 import {
+  type BorderSampleOffset,
+  isBorderSampleOffset,
   PENTAGON_VIDEO_PRESET,
   type VideoPreset,
 } from "../devices/videoPresets";
@@ -163,6 +165,10 @@ export class WorkerMachine implements MachineLike {
   hasFrame = false;
   presentationVersion = 0;
   videoPreset: VideoPreset;
+  private borderSampleOffsetPreference: BorderSampleOffset;
+  get borderSampleOffset(): BorderSampleOffset {
+    return this.borderSampleOffsetPreference;
+  }
   get timing() {
     return rasterTiming(this.videoPreset);
   }
@@ -175,10 +181,18 @@ export class WorkerMachine implements MachineLike {
   constructor(
     options: Pick<
       MachineOptions,
-      "rom" | "cpu7" | "videoPreset" | "mode48k" | "rtcEnabled"
+      | "rom"
+      | "cpu7"
+      | "videoPreset"
+      | "borderSampleOffset"
+      | "mode48k"
+      | "rtcEnabled"
     >,
   ) {
     this.videoPreset = options.videoPreset ?? PENTAGON_VIDEO_PRESET;
+    this.borderSampleOffsetPreference = options.borderSampleOffset ?? "preset";
+    if (!isBorderSampleOffset(this.borderSampleOffsetPreference))
+      throw new RangeError("Invalid border colour delay");
     this.cpu7 = options.cpu7 ?? false;
     this.active48kMode = options.rom.length === 16384 || !!options.mode48k;
     this.rgba = new Uint8ClampedArray(this.width * this.height * 4);
@@ -199,6 +213,7 @@ export class WorkerMachine implements MachineLike {
       mode48k: options.mode48k,
       rtcEnabled: options.rtcEnabled,
       preset: this.videoPreset,
+      borderSampleOffset: this.borderSampleOffsetPreference,
       turbo: this.cpu7,
       rawFrames: true,
     });
@@ -408,6 +423,13 @@ export class WorkerMachine implements MachineLike {
       this.epoch++;
       this.fire({ type: "border", value });
     }
+  }
+  setBorderSampleOffset(value: BorderSampleOffset): void {
+    if (!isBorderSampleOffset(value))
+      throw new RangeError("Invalid border colour delay");
+    if (value === this.borderSampleOffsetPreference) return;
+    this.borderSampleOffsetPreference = value;
+    this.fire({ type: "borderSampleOffset", value });
   }
   setShowTechnicalFields(value: boolean): void {
     if (value !== this.showTechnicalFields) {

@@ -134,7 +134,7 @@ it("preserves writes across turbo changes and execution chunk boundaries", () =>
   expect(new Set(writes.map((w) => w.slot)).size).toBe(writes.length);
 });
 
-it("commits at the last frame slot and never replays a held strobe next frame", () => {
+it("services a final-edge strobe in the next frame and never replays it", () => {
   const { machine, writes } = fixture([]);
   machine.cpu.clockEdge = () => {};
   machine.advancePixels(machine.videoPreset.pixelsPerFrame - 1);
@@ -148,22 +148,19 @@ it("commits at the last frame slot and never replays a held strobe next frame", 
     });
   };
   machine.advancePixels(1);
-  expect(writes).toEqual([
-    {
-      address: 0x17fe,
-      value: 0x17,
-      slot: machine.videoPreset.pixelsPerFrame - 1,
-    },
-  ]);
-  // The final CPU edge is after border sampling; the new latch starts next slot.
+  expect(writes).toEqual([]);
+  expect(machine.border.value).toBe(0);
   expect(machine.video.completed.border.at(-1)).toBe(0);
+  machine.advancePixels(1);
+  expect(writes).toEqual([{ address: 0x17fe, value: 0x17, slot: 0 }]);
   machine.advanceFrame();
   expect(writes).toHaveLength(1);
-  expect(machine.video.completed.border[0]).toBe(7);
+  expect(machine.video.completed.border[0]).toBe(0);
+  expect(machine.video.completed.border[1]).toBe(7);
 });
 
 it.each([0, 1])(
-  "keeps turbo border sampling between its two edges (write edge=%s)",
+  "services turbo I/O after its early edge or at the next slot head (write edge=%s)",
   (writeEdge) => {
     const { machine, writes } = fixture([], true);
     Object.assign(machine.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
@@ -178,16 +175,16 @@ it.each([0, 1])(
         });
     };
     machine.advanceFrame();
-    expect(writes).toEqual([{ address: 0xfe, value: 7, slot: 0 }]);
-    expect(machine.video.completed.border[0]).toBe(writeEdge === 0 ? 7 : 0);
-    expect(machine.video.completed.border[1]).toBe(7);
+    expect(writes).toEqual([{ address: 0xfe, value: 7, slot: writeEdge }]);
+    expect(machine.video.completed.border[0]).toBe(0);
+    expect(machine.video.completed.border[1]).toBe(writeEdge === 0 ? 7 : 0);
+    expect(machine.video.completed.border[2]).toBe(7);
   },
 );
 
 it.each([
   { name: "memory write", pins: { nIORQ: 1, nMREQ: 0 } },
   { name: "interrupt acknowledge", pins: { nM1: 0 } },
-  { name: "bus grant", pins: { nBUSACK: 0 } },
   { name: "undefined address", pins: { addr: undefined } },
   { name: "undefined data", pins: { data: undefined } },
   { name: "undefined IORQ", pins: { nIORQ: undefined } },
@@ -207,23 +204,25 @@ it.each([
   expect(writes).toHaveLength(0);
 });
 
-it("does not treat undefined-to-low or an already-low strobe as a falling edge", () => {
-  for (const nWR of [undefined, 0] as const) {
+it.each([undefined, 0] as const)(
+  "does not dispatch IORQ %s-to-low as a new assertion",
+  (iorq) => {
     const { machine, writes } = fixture([]);
     Object.assign(machine.cpu.bus, {
-      nWR,
-      nIORQ: 0,
+      nIORQ: iorq,
+      nWR: 1,
       nM1: 1,
       addr: 0xfe,
       data: 7,
     });
     machine.cpu.clockEdge = () => {
+      machine.cpu.bus.nIORQ = 0;
       machine.cpu.bus.nWR = 0;
     };
     machine.advancePixels(10);
     expect(writes).toHaveLength(0);
-  }
-});
+  },
+);
 
 it("suppresses strobes through a held reset and the final stretched reset edge", () => {
   const { machine, writes } = fixture([]);
@@ -247,5 +246,7 @@ it("suppresses strobes through a held reset and the final stretched reset edge",
   expect(writes).toHaveLength(0);
   expect(machine.cpu.bus.nRESET).toBe(1);
   machine.advancePixels(2);
+  expect(writes).toHaveLength(0); // New post-reset assertion is still pending.
+  machine.advancePixels(1);
   expect(writes).toHaveLength(1);
 });

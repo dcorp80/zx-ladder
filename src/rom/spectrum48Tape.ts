@@ -51,6 +51,14 @@ export class Spectrum48Tape {
       (!this.blocks || this.cursor === this.blocks.length)
     );
   }
+  get blockCount(): number {
+    return this.blocks?.length ?? 0;
+  }
+  /** The latest ROM block operation succeeded and reached the mounted tape's end. */
+  get successfullyLoaded(): boolean {
+    return this.lastBlockSucceeded && this.cursor === this.blockCount;
+  }
+  private lastBlockSucceeded = false;
   private menuAutoLoad = false;
   private blocks: TapBlock[] | null = null;
   private cursor = 0;
@@ -151,6 +159,7 @@ export class Spectrum48Tape {
   // UI operations may arrive between CPU operand reads. Let the result overlay
   // finish so the real RET still executes; only reset/ROM paging may discard it.
   cancel(clearOverlay = true): void {
+    this.lastBlockSucceeded = false;
     this.runHeader = null;
     this.typing = false;
     this.keyboard.release(this.owner);
@@ -282,6 +291,7 @@ export class Spectrum48Tape {
       0xc9,
     ];
     this.offset = 1;
+    this.lastBlockSucceeded = success;
     this.status = success
       ? `Block ${this.cursor}/${this.blocks.length} loaded${this.cursor === this.blocks.length ? "; end of tape" : ""}.`
       : `${reason} (block ${this.cursor}).`;
