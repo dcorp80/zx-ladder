@@ -17,7 +17,7 @@ it.each([false, true])(
       }
       for (let i = 0; i < 100; i++) {
         m.advanceFrame();
-        expect(m.dosEnabled).toBe(false);
+        expect(m.disk.dosEnabled).toBe(false);
       }
       expect(m.disk.romRequired).toBe(false);
       expect(m.mcu.latch).toBe(0x30);
@@ -78,7 +78,7 @@ it.each([false, true])(
     expect(m.memory.read(0x8001)).toBe(image[1]);
     expect(m.cpu.snapshot().main.h).toBe(0x81);
     expect(m.cpu.snapshot().main.b).toBe(0);
-    expect(m.dosEnabled).toBe(false);
+    expect(m.disk.dosEnabled).toBe(false);
     expect(m.disk.romRequired).toBe(false);
   },
 );
@@ -87,7 +87,7 @@ it("switches before the same fetch, gates helpers, and retries unsupported fetch
   rom.set([0xc3, 0, 0x3d]);
   const m = createMachine({ rom });
   expect(() => m.advancePixels(100)).toThrow("You need to provide TR-DOS ROM");
-  expect(m.dosEnabled).toBe(true);
+  expect(m.disk.dosEnabled).toBe(true);
   const dos = new Uint8Array(16384);
   dos.set([0x3e, 42, 0x32, 0, 0x80, 0x76], 0x3d00);
   m.setDosRom(dos);
@@ -145,7 +145,7 @@ it("128K ROM selection gates entry, and 7FFD changes under DOS preserve overlay"
   pair[0x3d00] = 0x76;
   const m = createMachine({ rom: pair });
   m.advancePixels(200);
-  expect(m.dosEnabled).toBe(false);
+  expect(m.disk.dosEnabled).toBe(false);
   m.setReset(true);
   m.setReset(false);
   m.advancePixels(6);
@@ -155,10 +155,10 @@ it("128K ROM selection gates entry, and 7FFD changes under DOS preserve overlay"
   dos[0x3d00] = 0x76;
   m.setDosRom(dos);
   m.advancePixels(300);
-  expect(m.dosEnabled).toBe(true);
+  expect(m.disk.dosEnabled).toBe(true);
   m.mcu.write(0);
   expect(m.memory.read(0)).toBe(0);
-  expect(m.dosEnabled).toBe(true);
+  expect(m.disk.dosEnabled).toBe(true);
 });
 
 const localDosRom = process.env.TRDOS_ROM;
@@ -431,4 +431,52 @@ it("matches the ROM next-sector pointer for an exact 256-byte CODE load", () => 
   expect(m.memory.read(0x8000)).toBe(77);
   expect(m.memory.read(0x5cf4)).toBe(3);
   expect(m.memory.read(0x5cf5)).toBe(1);
+});
+
+it("reads an omitted sector as zeros and grows a shortened disk through ROM-free 3D13", () => {
+  const rom = new Uint8Array(16384);
+  rom.set([
+    0x31,
+    0,
+    0xff,
+    0x01,
+    5,
+    1,
+    0x11,
+    0,
+    1,
+    0x21,
+    0,
+    0x81,
+    0xcd,
+    0x13,
+    0x3d, // read sector 16 into 8100
+    0x01,
+    6,
+    1,
+    0x11,
+    1,
+    1,
+    0x21,
+    0,
+    0x80,
+    0xcd,
+    0x13,
+    0x3d, // write sector 17 from 8000
+    0x76,
+  ]);
+  const m = createMachine({ rom });
+  const image = diskFixture().slice(0, 4096);
+  m.mountDisk(image, "a", "short.trd", false);
+  m.memory.write(0x8000, 0x5a);
+  m.advancePixels(3000);
+  expect(m.cpu.bus.nHALT).toBe(0);
+  expect(m.memory.read(0x8100)).toBe(0);
+  expect(m.memory.read(0x81ff)).toBe(0);
+  const saved = m.exportDisk(false);
+  expect(saved).toHaveLength(18 * 256);
+  expect(saved.slice(0, 4096)).toEqual(image);
+  expect(saved[16 * 256]).toBe(0);
+  expect(saved[17 * 256]).toBe(0x5a);
+  expect(m.disk.dirty).toBe(true);
 });

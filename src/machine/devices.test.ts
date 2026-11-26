@@ -1,8 +1,81 @@
+import { Z80Cpu } from "@dcorp80/z80cpu";
 import { describe, expect, it } from "vitest";
-import { BankedMemory } from "../devices/memory";
+import { BankedMemory, ExtensionRom } from "../devices/memory";
 import { DeviceBus } from "./devices";
 
+it("observes matching CPU port reads independently of the data driver", () => {
+  const seen: number[] = [];
+  const bus = new DeviceBus([
+    {
+      id: "probe",
+      ioReadObservers: [
+        { lowByte: 0xdf, observe: (address) => seen.push(address) },
+      ],
+    },
+    {
+      id: "driver",
+      io: [
+        {
+          lowMask: 255,
+          lowValue: 0xdf,
+          priority: 10,
+          blockLower: true,
+          read: () => 42,
+        },
+      ],
+    },
+  ]);
+  expect(bus.readIo(0xfbdf)).toBe(42);
+  bus.writeIo(0xfbdf, 0);
+  expect(bus.readCpuIo(0xfbfe)).toBe(255);
+  expect(seen).toEqual([]);
+  expect(bus.readCpuIo(0xfbdf)).toBe(42);
+  expect(seen).toEqual([0xfbdf]);
+});
+
 describe("memory dispatch", () => {
+  it("resolves a device-selected CPU ROM through direct and intercepted pages", () => {
+    const memory = new BankedMemory(new Uint8Array(16384).fill(0x31));
+    memory.registerRom(
+      ExtensionRom.Service,
+      new Array<number>(16384).fill(0x76),
+    );
+    const cpu = new Z80Cpu();
+    const bus = new DeviceBus([
+      memory,
+      {
+        id: "test-pager",
+        cpuReads: [
+          {
+            firstPage: 5,
+            lastPage: 5,
+            opcodeOnly: true,
+            read: () => {
+              memory.selectCpuRom(ExtensionRom.Service);
+              return undefined;
+            },
+          },
+        ],
+        memoryInterceptors: [
+          {
+            start: 0x1000,
+            end: 0x1001,
+            read: (a) => (a === 0x1001 ? 0 : undefined),
+          },
+        ],
+      },
+    ]);
+    expect(bus.readCpuMemory(0x0500, false, cpu)).toBe(0x31);
+    expect(bus.readCpuMemory(0x0500, true, cpu)).toBe(0x76);
+    expect(bus.readCpuMemory(0x1000, false, cpu)).toBe(0x76);
+    expect(bus.readCpuMemory(0x1001, false, cpu)).toBe(0);
+    expect(bus.readMemory(0x0500)).toBe(0x31);
+    expect(bus.readMemory(0x1000)).toBe(0x31);
+    bus.writeMemory(0x0500, 12);
+    expect(bus.readCpuMemory(0x0500, false, cpu)).toBe(0x76);
+    memory.registerRom(ExtensionRom.Service, undefined);
+    expect(bus.readCpuMemory(0x0500, false, cpu)).toBe(0x31);
+  });
   it("preserves bank selection, byte masking and ROM protection on direct pages", () => {
     const memory = new BankedMemory(new Uint8Array(16384).fill(0x42));
     const bus = new DeviceBus([memory]);

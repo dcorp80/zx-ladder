@@ -4,6 +4,10 @@ export interface MemoryMapping {
   romPage: number;
   screenPage: number;
 }
+export enum ExtensionRom {
+  Disk = 2,
+  Service = 3,
+}
 export const ROM_SIZE = 16384;
 export function validateRom(rom: Uint8Array): void {
   if (rom.length !== ROM_SIZE && rom.length !== ROM_SIZE * 2)
@@ -11,13 +15,22 @@ export function validateRom(rom: Uint8Array): void {
 }
 export class BankedMemory implements Device {
   readonly id = "memory";
-  /** Active CPU slots; entries alias physical pages, never copies. */
+  /** Guest banks, also used by inspection and physical helpers during a CPU service. */
   readonly banks: number[][];
   readonly ramPages: number[][];
   readonly romPages: number[][];
   readonly expanded: boolean;
   romIndex = 0;
-  dosRom?: number[];
+  private readonly romSlots: (number[] | undefined)[];
+  private guestOverlay?: ExtensionRom;
+  private cpuOverlay?: ExtensionRom;
+  get cpuRomSlot(): number {
+    return this.cpuOverlay ?? this.guestOverlay ?? this.romIndex;
+  }
+  private readonly cpuBanks: number[][];
+  get cpuRom(): readonly number[] {
+    return this.cpuBanks[0];
+  }
   private screen: number[];
   /** Paired physical page; updated with paging, never resolved via status. */
   private alternateScreen: number[];
@@ -30,12 +43,14 @@ export class BankedMemory implements Device {
     );
     this.romPages = [Array.from(rom.subarray(0, ROM_SIZE))];
     if (this.expanded) this.romPages.push(Array.from(rom.subarray(ROM_SIZE)));
+    this.romSlots = [...this.romPages];
     this.banks = [
       this.romPages[0],
       this.ramPages[5],
       this.ramPages[2],
       this.ramPages[0],
     ];
+    this.cpuBanks = [...this.banks];
     this.screen = this.ramPages[5];
     this.alternateScreen = this.ramPages[4];
     this.memory = [
@@ -43,6 +58,7 @@ export class BankedMemory implements Device {
         start: 0,
         end: 0xffff,
         read: (a) => this.read(a),
+        readCpu: (a) => this.cpuBanks[a >>> 14][a & 0x3fff],
         write: (a, v) => this.write(a, v),
       },
     ];
@@ -58,11 +74,39 @@ export class BankedMemory implements Device {
   map(latch: number): void {
     if (!this.expanded) return;
     this.romIndex = (latch >>> 4) & 1;
-    this.banks[0] = this.romPages[this.romIndex];
-    this.banks[3] = this.ramPages[latch & 7];
+    this.updateGuestRom();
+    this.banks[3] = this.cpuBanks[3] = this.ramPages[latch & 7];
     const screenPage = latch & 8 ? 7 : 5;
     this.screen = this.ramPages[screenPage];
     this.alternateScreen = this.ramPages[screenPage ^ 1];
+  }
+  registerRom(slot: ExtensionRom, page: number[] | undefined): void {
+    if (page && page.length !== ROM_SIZE)
+      throw new RangeError("Expected a 16 KiB extension ROM");
+    this.romSlots[slot] = page;
+    if (!page) {
+      if (this.guestOverlay === slot) this.guestOverlay = undefined;
+      if (this.cpuOverlay === slot) this.cpuOverlay = undefined;
+    }
+    this.updateGuestRom();
+  }
+  /** Guest mapping is also visible to inspection and media transfers. */
+  selectGuestRom(slot?: ExtensionRom): void {
+    this.guestOverlay =
+      slot !== undefined && this.romSlots[slot] ? slot : undefined;
+    this.updateGuestRom();
+  }
+  private updateGuestRom(): void {
+    this.banks[0] =
+      this.romSlots[this.guestOverlay ?? this.romIndex] ??
+      this.romPages[this.romIndex];
+    this.selectCpuRom(this.cpuOverlay);
+  }
+  /** Temporarily override CPU cycles without changing the guest paging latch. */
+  selectCpuRom(slot?: ExtensionRom): void {
+    const page = slot === undefined ? undefined : this.romSlots[slot];
+    this.cpuOverlay = page ? slot : undefined;
+    this.cpuBanks[0] = page ?? this.banks[0];
   }
   /** Physical video access, independent of CPU mappings and overlays. */
   readonly readScreen = (address: number): number =>
@@ -71,11 +115,7 @@ export class BankedMemory implements Device {
   readonly readExtendedScreen = (address: number): number =>
     (address & 0x4000 ? this.alternateScreen : this.screen)[address & 0x3fff];
   read(address: number): number {
-    return (
-      (address & 0xc000) === 0 && this.dosRom
-        ? this.dosRom
-        : this.banks[(address & 0xffff) >>> 14]
-    )[address & 0x3fff];
+    return this.banks[(address & 0xffff) >>> 14][address & 0x3fff];
   }
   write(address: number, value: number): void {
     const bank = (address & 0xffff) >>> 14;

@@ -3,7 +3,7 @@ import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { expect, it, vi } from "vitest";
 import { fileId } from "../../files/library";
 import { createMachine, type Machine } from "../../machine/machine";
-import { MemoryBackend } from "../../storage/memory";
+import { MemoryBackend } from "../../storage";
 import { createAppStore, StoreProvider } from "../../store";
 import { makeFakeLoop } from "../../test/fakes";
 import { sclFixture } from "../../test/scl";
@@ -97,7 +97,7 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     active.disk.image[5000] = 93;
     active.disk.changed();
     active.disk.dosEnabled = true;
-    active.memory.dosRom = active.disk.rom;
+    expect(active.memory.banks[0]).toBe(active.disk.rom);
     store.refresh();
     fireEvent.click(mounted.getByRole("button", { name: "Remove ROM" }));
     await waitFor(() => expect(store.dosRom()).toBeNull());
@@ -107,7 +107,9 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     expect(await backend.loadRom("trdos")).toBeNull();
     expect((await backend.loadRom())?.name).toBe("48.rom");
     expect(active.disk.rom).toBeUndefined();
-    expect(active.memory.dosRom).toBeUndefined();
+    expect(active.memory.banks[0]).toBe(
+      active.memory.romPages[active.memory.romIndex],
+    );
     expect(active.disk.image[5000]).toBe(93);
     expect(active.disk.dirty).toBe(true);
     const withoutDos = await createAppStore({

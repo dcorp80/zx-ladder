@@ -6,7 +6,13 @@ import {
   trdGeometry,
 } from "../files/trd";
 import type { Device, IoClaim } from "../machine/devices";
+import { type BankedMemory, ExtensionRom } from "./memory";
 export type DiskDrive = 0 | 1;
+
+const SECTORS_PER_SIDE = 16;
+const SECTOR_BYTES = 256;
+// At 250 kbit/s a byte takes 32 µs, or 224 slots of the 7 MHz machine clock.
+const DISK_BYTE_TICKS = 224;
 
 interface DriveMedia {
   bytes?: Uint8Array;
@@ -29,6 +35,24 @@ export interface DiskState {
 export class BetaDisk implements Device {
   readonly id = "beta-disk";
   readonly io: IoClaim[];
+  private readonly pageOnFetch = (address: number) => {
+    this.opcodeFetch(address);
+    return undefined;
+  };
+  readonly cpuReads = [
+    {
+      firstPage: 0x3d,
+      lastPage: 0x3d,
+      opcodeOnly: true,
+      read: this.pageOnFetch,
+    },
+    {
+      firstPage: 0x40,
+      lastPage: 0xff,
+      opcodeOnly: true,
+      read: this.pageOnFetch,
+    },
+  ];
   private readonly media: [DriveMedia, DriveMedia] = [
     this.emptyMedia(),
     this.emptyMedia(),
@@ -69,7 +93,29 @@ export class BetaDisk implements Device {
     if (this.selected) this.selected.dirty = value;
   }
   romRequired = false;
-  dosEnabled = false;
+  private dosActive = false;
+  get dosEnabled(): boolean {
+    return this.dosActive;
+  }
+  set dosEnabled(active: boolean) {
+    if (this.dosActive === active) return;
+    this.dosActive = active;
+    this.paging?.selectGuestRom(
+      active && this.rom ? ExtensionRom.Disk : undefined,
+    );
+    this.dosChanged?.(active);
+  }
+  /** Apply the Beta interface's paging rules before resolving the M1 byte. */
+  opcodeFetch(address: number): void {
+    if (this.dosActive) {
+      if (address >= 0x4000) this.dosEnabled = false;
+    } else if (
+      address >>> 8 === 0x3d &&
+      (!this.paging?.expanded || this.paging.romIndex === 1)
+    ) {
+      this.dosEnabled = true;
+    }
+  }
   rom?: number[];
   track = 0;
   sector = 1;
@@ -99,6 +145,7 @@ export class BetaDisk implements Device {
   private position = 0;
   private writeOffset = -1;
   private multi = false;
+  private sectorReadDeadline = Infinity;
   get image(): Uint8Array {
     if (!this.bytes) throw new Error("No disk mounted.");
     return this.bytes;
@@ -112,7 +159,14 @@ export class BetaDisk implements Device {
   get ready() {
     return this.drive < 2 && !!this.bytes;
   }
-  constructor(private readonly ticks: () => number = () => 0) {
+  constructor(
+    private readonly ticks: () => number = () => 0,
+    private readonly paging?: Pick<
+      BankedMemory,
+      "expanded" | "romIndex" | "selectGuestRom" | "registerRom"
+    >,
+    private readonly dosChanged?: (active: boolean) => void,
+  ) {
     this.io = [0x1f, 0x3f, 0x5f, 0x7f, 0xff].map((lowValue) => ({
       lowMask: 255,
       lowValue,
@@ -160,6 +214,11 @@ export class BetaDisk implements Device {
     if (!bytes) throw new Error("No disk mounted.");
     return bytes;
   }
+  exportImage(saved = true, drive: DiskDrive = 0): Uint8Array {
+    const bytes = this.imageFor(drive).slice();
+    if (saved) this.setDirty(drive, false);
+    return bytes;
+  }
   setDirty(drive: DiskDrive, dirty: boolean): void {
     this.media[drive].dirty = dirty;
   }
@@ -183,6 +242,9 @@ export class BetaDisk implements Device {
   }
   reset() {
     this.dosEnabled = false;
+    this.resetController();
+  }
+  private resetController() {
     this.romRequired = false;
     this.system = 0x14;
     this.track = 0;
@@ -193,16 +255,16 @@ export class BetaDisk implements Device {
     this.buffer = undefined;
     this.multi = false;
     this.writeOffset = -1;
+    this.sectorReadDeadline = Infinity;
   }
   setRom(bytes: Uint8Array | null) {
-    if (bytes === null) {
-      this.rom = undefined;
-      return;
-    }
-    if (bytes.length !== 16384)
+    if (bytes !== null && bytes.length !== 16384)
       throw new Error("TR-DOS ROM must be exactly 16 KiB.");
-    this.rom = Array.from(bytes);
-    this.romRequired = false;
+    this.rom = bytes === null ? undefined : Array.from(bytes);
+    if (bytes !== null) this.romRequired = false;
+    this.paging?.registerRom(ExtensionRom.Disk, this.rom);
+    if (this.dosActive)
+      this.paging?.selectGuestRom(this.rom ? ExtensionRom.Disk : undefined);
   }
   changed() {
     this.dirty = true;
@@ -214,6 +276,7 @@ export class BetaDisk implements Device {
     this.intrq = true;
     this.buffer = undefined;
     this.writeOffset = -1;
+    this.sectorReadDeadline = Infinity;
   }
   private transfer(write: boolean) {
     if (!this.ready) {
@@ -225,21 +288,42 @@ export class BetaDisk implements Device {
       this.head >= this.geometry.tracks ||
       this.side >= this.geometry.sides ||
       this.sector < 1 ||
-      this.sector > 16
+      this.sector > SECTORS_PER_SIDE
     ) {
       this.finish(0x10);
       return;
     }
     const offset =
-      ((this.head * this.geometry.sides + this.side) * 16 + this.sector - 1) *
-      256;
-    this.buffer = new Uint8Array(256);
-    if (!write) this.buffer.set(this.image.subarray(offset, offset + 256));
+      ((this.head * this.geometry.sides + this.side) * SECTORS_PER_SIDE +
+        this.sector -
+        1) *
+      SECTOR_BYTES;
+    this.buffer = new Uint8Array(SECTOR_BYTES);
+    if (!write)
+      this.buffer.set(this.image.subarray(offset, offset + SECTOR_BYTES));
     this.writeOffset = write ? offset : -1;
     this.position = 0;
     this.status = 3;
+    if (!write) this.scheduleSectorReadCompletion();
+  }
+  private scheduleSectorReadCompletion() {
+    const followingSectors = this.multi ? SECTORS_PER_SIDE - this.sector : 0;
+    const remaining = (followingSectors + 1) * SECTOR_BYTES - this.position;
+    this.sectorReadDeadline = this.ticks() + remaining * DISK_BYTE_TICKS;
+  }
+  private expireSectorRead() {
+    if (
+      this.sectorReadDeadline === Infinity ||
+      this.ticks() < this.sectorReadDeadline
+    )
+      return;
+    // Byte delivery is demand-driven, but the disk keeps turning when the
+    // guest waits for INTRQ without reading the requested data.
+    if (this.multi) this.sector = SECTORS_PER_SIDE + 1;
+    this.finish(4); // Lost Data
   }
   read(port: number): number {
+    this.expireSectorRead();
     switch (port) {
       case 0x1f: {
         const value =
@@ -259,7 +343,9 @@ export class BetaDisk implements Device {
       case 0x7f:
         if (this.buffer && this.writeOffset < 0) {
           this.data = this.buffer[this.position++];
-          this.nextByte(false);
+          if (this.position === this.buffer.length) this.nextByte(false);
+          else if (this.sectorReadDeadline !== Infinity)
+            this.scheduleSectorReadCompletion();
         }
         return this.data;
     }
@@ -277,10 +363,11 @@ export class BetaDisk implements Device {
       this.image.set(this.buffer, this.writeOffset);
       this.changed();
     }
-    if (this.multi && ++this.sector <= 16) this.transfer(write);
+    if (this.multi && ++this.sector <= SECTORS_PER_SIDE) this.transfer(write);
     else this.finish();
   }
   write(port: number, value: number) {
+    this.expireSectorRead();
     switch (port) {
       case 0x3f:
         this.track = value;
@@ -296,11 +383,8 @@ export class BetaDisk implements Device {
         }
         return;
       case 0xff:
-        if (!(value & 4)) {
-          const active = this.dosEnabled;
-          this.reset();
-          this.dosEnabled = active;
-        } else if (this.buffer && (value ^ this.system) & 0x13) this.finish(4);
+        if (!(value & 4)) this.resetController();
+        else if (this.buffer && (value ^ this.system) & 0x13) this.finish(4);
         this.system = value;
         return;
       case 0x1f:
@@ -311,6 +395,7 @@ export class BetaDisk implements Device {
     this.buffer = undefined;
     this.writeOffset = -1;
     this.multi = false;
+    this.sectorReadDeadline = Infinity;
     this.intrq = false;
     if ((value & 0xf0) === 0xd0) {
       this.status = 0;

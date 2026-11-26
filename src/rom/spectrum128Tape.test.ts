@@ -226,7 +226,7 @@ it("cancels pending menu selection on user input or reset without releasing user
   const m = createMachine({ rom: firmware });
   m.loadTape(basicTape(), "cancel.tap");
   // Simulate the verified ROM0 menu polling event and its emulated frame delay.
-  m.tape.read(0x3683, true, m.cpu);
+  m.bus.readCpuMemory(0x3683, true, m.cpu);
   for (let i = 0; i < 8; i++) m.tape.frame();
   expect(m.keyboard.isPressed("ENTER")).toBe(true);
   m.keyboard.press("host:test", "X");

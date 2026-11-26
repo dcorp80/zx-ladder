@@ -285,7 +285,7 @@ it("handles a zero-length request", () => {
 it("cancels typing immediately without releasing user keys", () => {
   const m = createMachine({ rom: fixture() });
   m.loadTape(bytes, "keys.tap");
-  m.tape.read(0x10a8, true, m.cpu);
+  m.bus.readCpuMemory(0x10a8, true, m.cpu);
   for (let i = 0; i < 8; i++) m.tape.frame();
   expect(m.keyboard.isPressed("J")).toBe(true);
   m.keyboard.press("host:test", "X");

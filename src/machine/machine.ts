@@ -14,6 +14,7 @@ import { KeyboardDevice } from "../devices/keyboard";
 import { Mcu } from "../devices/mcu";
 import { BankedMemory } from "../devices/memory";
 import { PortFeInputDevice } from "../devices/portFeInput";
+import { ServiceDevice } from "../devices/service";
 import { type RasterVideo, TimedVideo } from "../devices/video";
 import {
   type BorderSampleOffset,
@@ -23,10 +24,8 @@ import {
   type VideoPreset,
   validateVideoPreset,
 } from "../devices/videoPresets";
-import { parseTape } from "../files/tape";
-import { basicTape, dosLauncher, trdBoot } from "../files/trd";
 import { Spectrum48CapsLock } from "../rom/spectrum48CapsLock";
-import { Spectrum48Tape } from "../rom/spectrum48Tape";
+import { TapeDeck } from "../rom/tapeDeck";
 import { TrdosService } from "../rom/trdos";
 import {
   CPU_LOAD_SAMPLE_FRAMES,
@@ -208,7 +207,7 @@ export class Machine implements ClockContext {
   setRtcEnabled(enabled: boolean): void {
     this.rtc.enabled = enabled;
   }
-  readonly kempston = new KempstonDevice(() => this.dosEnabled);
+  readonly kempston = new KempstonDevice(() => this.disk.dosEnabled);
   kempstonInput(input: KempstonInput) {
     this.kempston.input(input);
   }
@@ -217,7 +216,7 @@ export class Machine implements ClockContext {
   }
   readonly keyboard = new KeyboardDevice();
   readonly portFeInput = new PortFeInputDevice();
-  readonly disk = new BetaDisk(() => this.elapsedTicks);
+  readonly disk: BetaDisk;
   readonly dos: TrdosService;
   get diskState() {
     return this.disk.stateFor(0);
@@ -225,16 +224,14 @@ export class Machine implements ClockContext {
   get diskStates() {
     return this.disk.states;
   }
-  get dosEnabled() {
-    return this.disk.dosEnabled;
+  readonly tapes: TapeDeck;
+  readonly service: ServiceDevice;
+  get tape() {
+    return this.tapes.user;
   }
-  readonly tape: Spectrum48Tape;
-  private readonly diskTape: Spectrum48Tape;
-  private diskTapeActive = false;
   get tapeState() {
     return this.tape.state;
   }
-  private readonly capsLock: Spectrum48CapsLock;
   video: RasterVideo;
   bus: DeviceBus;
   readonly counters = createCounters();
@@ -329,28 +326,36 @@ export class Machine implements ClockContext {
           ? this.memory.readExtendedScreen(address)
           : this.memory.readScreen(address),
     };
-    this.dos = new TrdosService(this.memory, this.disk);
-    const is48k = () =>
-      !this.memory.expanded || (this.mcu.latch & 0x30) === 0x30;
-    this.tape = new Spectrum48Tape(
+    this.tapes = new TapeDeck(
       this.memory,
       this.keyboard,
-      undefined,
-      is48k,
+      () => this.active48kMode,
+      () => this.mode48k,
+      (rewindUserTape) => {
+        this.applyReset(true, rewindUserTape);
+        this.applyReset(false, rewindUserTape);
+      },
     );
-    this.diskTape = new Spectrum48Tape(
+    this.disk = new BetaDisk(
+      () => this.elapsedTicks,
       this.memory,
-      this.keyboard,
-      "disk-auto-load",
-      is48k,
+      (active) => {
+        this.kempston.clearButtons();
+        this.service.dosChanged(active);
+      },
     );
-    this.capsLock = new Spectrum48CapsLock(this.memory, this.keyboard);
+    this.dos = new TrdosService(this.memory, this.disk, (bytes) =>
+      this.tapes.startDisk(bytes),
+    );
+    this.service = new ServiceDevice(
+      this.memory,
+      this.disk,
+      this.dos,
+      this.tapes,
+      new Spectrum48CapsLock(this.memory, this.keyboard),
+    );
     this.rtc.enabled = options.rtcEnabled ?? true;
-    this.mcu = new Mcu(this.memory, () => {
-      this.tape.romChanged();
-      this.diskTape.romChanged();
-      this.capsLock.reset();
-    });
+    this.mcu = new Mcu(this.memory, () => this.service.romChanged());
     this.mcu.reset(this.mode48k ? 0x30 : 0);
     this.border = new BorderDevice(
       this.config.borderPort.mask,
@@ -360,19 +365,7 @@ export class Machine implements ClockContext {
     this.video = this.videoFactory(this.videoPreset);
     this.configureVideo(this.video);
     this.updateInterruptPosition();
-    this.bus = new DeviceBus([
-      this.memory,
-      this.disk,
-      ...(this.memory.expanded ? [this.mcu] : []),
-      this.ay,
-      this.border,
-      this.keyboard,
-      this.kempston,
-      this.rtc,
-      this.portFeInput,
-      this.video,
-      ...this.extraDevices,
-    ]);
+    this.bus = this.createBus(this.video);
     this.clocks = this.bus.clocks.map((h) => ({
       divider: h.divider,
       remaining: h.phase,
@@ -388,16 +381,11 @@ export class Machine implements ClockContext {
     this.cpu.bus.nBUSRQ = 1;
     this.cpu.bus.nINT = 1;
   }
-  /** Replace raster geometry while preserving the running clock phase. */
-  setVideoPreset(preset: VideoPreset): void {
-    validateVideoPreset(preset);
-    const position = this.framePosition % preset.pixelsPerFrame;
-    const video = this.videoFactory(preset);
-    video.extendedMode = this.video.extendedMode;
-    this.configureVideo(video);
-    const bus = new DeviceBus([
+  private createBus(video: RasterVideo): DeviceBus {
+    return new DeviceBus([
       this.memory,
       this.disk,
+      this.service,
       ...(this.memory.expanded ? [this.mcu] : []),
       this.ay,
       this.border,
@@ -408,6 +396,15 @@ export class Machine implements ClockContext {
       video,
       ...this.extraDevices,
     ]);
+  }
+  /** Replace raster geometry while preserving the running clock phase. */
+  setVideoPreset(preset: VideoPreset): void {
+    validateVideoPreset(preset);
+    const position = this.framePosition % preset.pixelsPerFrame;
+    const video = this.videoFactory(preset);
+    video.extendedMode = this.video.extendedMode;
+    this.configureVideo(video);
+    const bus = this.createBus(video);
     const clocks = bus.clocks.map(
       (h) =>
         this.clocks.find((old) => old.tick === h.tick) ?? {
@@ -493,12 +490,7 @@ export class Machine implements ClockContext {
       this.video.extendedMode = false;
       this.disk.reset();
       this.kempston.reset();
-      this.memory.dosRom = undefined;
-      this.dos.reset();
-      this.capsLock.reset();
-      this.tape.reset(rewindUserTape);
-      this.diskTape.reset();
-      this.diskTapeActive = false;
+      this.service.reset(rewindUserTape);
     }
     this.resetHeld = pressed;
     this.cpu.bus.nRESET = this.resetHeld || this.resetHalfCycles > 0 ? 0 : 1;
@@ -507,7 +499,6 @@ export class Machine implements ClockContext {
 
   setDosRom(bytes: Uint8Array | null): void {
     this.disk.setRom(bytes);
-    if (this.disk.dosEnabled) this.memory.dosRom = this.disk.rom;
   }
   mountDisk(
     bytes: Uint8Array,
@@ -517,47 +508,22 @@ export class Machine implements ClockContext {
     dirty = false,
     drive: DiskDrive = 0,
   ): void {
-    this.disk.mount(bytes, id, name, drive);
-    this.disk.setDirty(drive, dirty);
-    this.memory.dosRom = this.disk.dosEnabled ? this.disk.rom : undefined;
-    const boot = trdBoot(this.disk.stateFor(drive).catalog);
-    if (autoRun && boot) this.runDisk(boot.index, drive);
+    this.dos.mount(bytes, id, name, autoRun, dirty, drive);
   }
   ejectDisk(drive: DiskDrive = 0): void {
     this.disk.eject(drive);
-    this.memory.dosRom = this.disk.dosEnabled ? this.disk.rom : undefined;
   }
   exportDisk(saved = true, drive: DiskDrive = 0): Uint8Array {
-    const image = this.disk.imageFor(drive);
-    if (saved) this.disk.setDirty(drive, false);
-    return image.slice();
+    return this.disk.exportImage(saved, drive);
   }
   runDisk(index: number, drive: DiskDrive = 0): void {
-    const file = this.disk
-      .stateFor(drive)
-      .catalog.find((f) => f.index === index && f.ext === "B");
-    if (!file) throw new Error("BASIC file is no longer on the disk.");
-    const image = this.disk.imageFor(drive);
-    const tape = this.disk.rom
-      ? dosLauncher(file.name, drive)
-      : basicTape(image, file);
-    this.startTape(this.diskTape, tape, "disk-start.tap", true);
-    this.diskTapeActive = true;
-    this.disk.selectDrive(drive);
-    this.dos.prepareBasic = this.disk.rom ? undefined : file;
-    this.dos.prepareDrive = drive;
+    this.dos.run(index, drive);
   }
   mountTape(bytes: Uint8Array, name: string): void {
-    this.tape.mount(bytes, name, false);
-    this.diskTape.eject();
+    this.tapes.mount(bytes, name);
   }
   runTape(index: number): void {
-    this.validateTapeLoader(this.tape, true);
-    this.tape.assertRunnable(index);
-    this.setReset(true);
-    this.setReset(false);
-    this.tape.run(index);
-    this.diskTape.eject();
+    this.tapes.run(index);
   }
   seekTape(index: number): void {
     this.tape.seek(index);
@@ -566,64 +532,29 @@ export class Machine implements ClockContext {
     this.tape.eject();
   }
   loadTape(bytes: Uint8Array, name: string, reset = false): void {
-    this.startTape(this.tape, bytes, name, reset);
-    this.diskTape.eject();
-  }
-  private startTape(
-    service: Spectrum48Tape,
-    bytes: Uint8Array,
-    name: string,
-    reset: boolean,
-  ): void {
-    const willReset = reset || this.active48kMode || this.tape.supports128Menu;
-    this.validateTapeLoader(service, willReset);
-    // Validate before touching the running machine.
-    const is128 =
-      this.memory.expanded &&
-      (willReset ? !this.mode48k : (this.mcu.latch & 0x30) !== 0x30);
-    parseTape(bytes, name, is128);
-    if (willReset) {
-      // Disk autoload resets the CPU without moving the mounted user's tape.
-      this.applyReset(true, service === this.tape);
-      this.applyReset(false, service === this.tape);
-    }
-    if (service === this.diskTape) this.tape.cancel(false);
-    service.mount(bytes, name);
-  }
-
-  private validateTapeLoader(service: Spectrum48Tape, reset = false): void {
-    const romIndex = reset
-      ? this.memory.expanded && this.mode48k
-        ? 1
-        : 0
-      : this.memory.romIndex;
-    if (!service.canMountRom(romIndex))
-      throw new Error("This ROM is not supported by the flash tape loader.");
+    this.tapes.load(bytes, name, reset);
   }
 
   /** Service a newly asserted request at its memory-slot sampling phase. */
-  private serviceIorq(): void {
-    const b = this.cpu.bus;
+  private serviceIorq(b: Z80Cpu["bus"]): void {
     const request = this.previousIorq === 1 && b.nIORQ === 0;
     this.previousIorq = b.nIORQ;
     if (!request) return;
     if (b.nM1 === 0) {
+      this.bus.acknowledgeInterrupt();
       b.data = 255;
       this.interruptRemaining = 0;
       b.nINT = 1;
       return;
     } else if (b.addr !== undefined) {
       if (b.nRD === 0) {
-        this.kempston.observeRead(b.addr);
-        b.data = this.bus.readIo(b.addr);
+        b.data = this.bus.readCpuIo(b.addr);
       } else if (b.nWR === 0 && b.data !== undefined)
         this.bus.writeIo(b.addr, b.data);
     }
   }
 
-  private cpuEdge(): void {
-    const b = this.cpu.bus;
-
+  private cpuEdge(b: Z80Cpu["bus"]): void {
     this.cpu.clockEdge();
     // A request produced under reset must not leak into the next slot after
     // the stretched reset is released below.
@@ -654,6 +585,7 @@ export class Machine implements ClockContext {
     // hooks still observe live counters, frame position and CPU pin values.
     const video = this.video;
     const bus = this.bus;
+    const service = this.service;
     const videoMemory = this.videoMemory;
     const counters = this.counters;
     const clocks = this.clocks;
@@ -674,7 +606,8 @@ export class Machine implements ClockContext {
         counters[Counter.h] = hPositions[position % width];
         counters[Counter.v] = vPositions[symbolIndex];
         if (position === interruptPosition) this.interruptRemaining = width;
-        this.cpu.bus.nINT = this.interruptRemaining > 0 ? 0 : 1;
+        const b = this.cpu.bus;
+        b.nINT = this.interruptRemaining > 0 ? 0 : 1;
         if (symbolClock) {
           if (symbolClockRemaining === 0) {
             if (position === flashPosition) counters[Counter.flash]++;
@@ -691,63 +624,12 @@ export class Machine implements ClockContext {
           }
         }
 
-        this.serviceIorq();
-        const b = this.cpu.bus;
+        this.serviceIorq(b);
         const request =
           this.previousMreq === 1 && b.nMREQ === 0 && b.nRFSH === 1;
         if (request && b.addr !== undefined) {
           if (b.nRD === 0) {
-            const opcode = b.nM1 === 0;
-            if (opcode) {
-              const before = this.disk.dosEnabled;
-
-              if (
-                (b.addr & 0xff00) === 0x3d00 &&
-                (!this.memory.expanded || this.mcu.latch & 16)
-              )
-                this.disk.dosEnabled = true;
-              else if (b.addr >= 0x4000) this.disk.dosEnabled = false;
-              if (before !== this.disk.dosEnabled) {
-                this.kempston.input({ action: "buttons", buttons: 0 });
-                this.memory.dosRom = this.disk.dosEnabled
-                  ? this.disk.rom
-                  : undefined;
-                if (this.disk.dosEnabled) {
-                  this.tape.cancel();
-                  this.diskTape.cancel();
-                  this.diskTapeActive = false;
-                } else {
-                  this.tape.romChanged();
-                  this.diskTape.romChanged();
-                }
-                this.capsLock.reset();
-              }
-              this.dos.fetchRam(b.addr, true);
-              if (!this.dosEnabled)
-                if (b.addr === 0x10a8) {
-                  this.dos.basicReady();
-                  this.capsLock.keyboardPoll();
-                } else if (
-                  b.addr === 0x0805 &&
-                  this.diskTape.blockCount === 2 &&
-                  this.diskTape.successfullyLoaded
-                )
-                  // 128K ROM data return: reserve DOS workspace after its bootstrap.
-                  this.dos.basicReady();
-            }
-
-            if (this.diskTapeActive && this.diskTape.complete)
-              this.diskTapeActive = false;
-            b.data =
-              this.dos.read(b.addr, opcode, this.cpu) ??
-              (!this.dosEnabled
-                ? (this.diskTapeActive ? this.diskTape : this.tape).read(
-                    b.addr,
-                    opcode,
-                    this.cpu,
-                  )
-                : undefined) ??
-              bus.readMemory(b.addr);
+            b.data = bus.readCpuMemory(b.addr, b.nM1 === 0, this.cpu);
           } else if (b.nRD === 1 && b.data !== undefined) {
             bus.writeMemory(b.addr, b.data);
           }
@@ -758,18 +640,18 @@ export class Machine implements ClockContext {
         this.previousMreq = b.nMREQ;
         if (b.nHALT === 0) this.haltedSlots++;
         if (turbo) {
-          this.cpuEdge();
+          this.cpuEdge(b);
           // M1 can release MREQ on this rising edge before refresh asserts it
           // again on the final falling edge. Retain that intervening high.
           this.previousMreq = b.nMREQ;
-          this.serviceIorq();
+          this.serviceIorq(b);
         }
-        const interrupt = this.cpu.bus.nINT === 0;
+        const interrupt = b.nINT === 0;
         if (interrupt !== this.sampledInterrupt) {
           video.captureInterrupt(position, interrupt);
           this.sampledInterrupt = interrupt;
         }
-        this.cpuEdge();
+        this.cpuEdge(b);
         // Both fixed dividers fall at the end of odd memory slots. Switching
         // here preserves rising/falling alignment without inserting an edge.
         if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
@@ -809,10 +691,7 @@ export class Machine implements ClockContext {
           this.borderCapturedEnd = 0;
           video.finishFrame();
           this.keyboard.advanceFrame();
-          if (!this.dosEnabled)
-            (this.diskTapeActive ? this.diskTape : this.tape).frame();
-          if (this.cpu.bus.nRESET !== 0 && !this.dosEnabled)
-            this.capsLock.advanceFrame();
+          service.frame(b.nRESET === 0);
           counters[Counter.frames]++;
         } else if (this.elapsedTicks === this.nextAudioFlush) this.flushAudio();
       }

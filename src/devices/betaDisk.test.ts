@@ -1,6 +1,30 @@
 import { expect, it } from "vitest";
 import { diskFixture } from "../test/trd";
 import { BetaDisk } from "./betaDisk";
+import { BankedMemory } from "./memory";
+
+it("keeps the DOS page mapped across controller reset and restores the latest Spectrum page on exit", () => {
+  const spectrum = new Uint8Array(32768).fill(0x11);
+  spectrum.fill(0x22, 16384);
+  const memory = new BankedMemory(spectrum);
+  const transitions: boolean[] = [];
+  const disk = new BetaDisk(undefined, memory, (active) =>
+    transitions.push(active),
+  );
+  disk.setRom(new Uint8Array(16384).fill(0x33));
+  disk.opcodeFetch(0x3d00);
+  expect(memory.read(0x3d00)).toBe(0x11);
+  memory.map(0x10);
+  disk.opcodeFetch(0x3d00);
+  expect(memory.read(0x3d00)).toBe(0x33);
+  memory.map(0);
+  disk.write(0xff, 0);
+  expect(transitions).toEqual([true]);
+  expect(memory.read(0)).toBe(0x33);
+  disk.opcodeFetch(0x4000);
+  expect(transitions).toEqual([true, false]);
+  expect(memory.read(0)).toBe(0x11);
+});
 
 it("reads and writes sectors, side selection, errors and an empty drive B", () => {
   const d = new BetaDisk(),
@@ -30,6 +54,30 @@ it("reads and writes sectors, side selection, errors and an empty drive B", () =
   expect(d.dirty).toBe(true);
   expect(d.image[0]).toBe(42);
 });
+
+it.each([
+  { command: 0x80, finalSector: 15, remainingBytes: 255 },
+  { command: 0x9e, finalSector: 17, remainingBytes: 511 },
+])(
+  "completes an unread sector transfer with Lost Data and INTRQ ($command)",
+  ({ command, finalSector, remainingBytes }) => {
+    let ticks = 0;
+    const d = new BetaDisk(() => ticks);
+    d.mount(diskFixture(), "disk", "disk.trd");
+    d.write(0x5f, 15);
+    d.write(0x1f, command);
+    ticks = 2_000;
+    d.read(0x7f);
+    ticks += remainingBytes * 224 - 1;
+    for (let i = 0; i < 10; i++) expect(d.read(0xff)).toBe(0x40);
+    expect(d.read(0x1f)).toBe(3);
+    ticks++;
+    expect(d.read(0xff)).toBe(0x80);
+    expect(d.read(0x5f)).toBe(finalSector);
+    expect(d.read(0x1f)).toBe(4);
+    expect(d.read(0xff)).toBe(0);
+  },
+);
 
 it("keeps writable media and physical head positions independent for A and B", () => {
   const d = new BetaDisk();

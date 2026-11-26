@@ -113,7 +113,7 @@ it("services a held MREQ only once, including across a frame boundary", () => {
   const m = createMachine({ rom: rom() });
   m.cpu.clockEdge = () => {};
   m.advancePixels(m.videoPreset.pixelsPerFrame - 1);
-  const read = vi.spyOn(m.memory, "read");
+  const read = vi.spyOn(m.bus, "readCpuMemory");
   Object.assign(m.cpu.bus, { nMREQ: 0, nRD: 0, nRFSH: 1, addr: 0x8000 });
   m.advancePixels(1);
   m.advancePixels(10);

@@ -1,8 +1,13 @@
-import type { Z80Cpu } from "@dcorp80/z80cpu";
+import type { CpuState, Z80Cpu } from "@dcorp80/z80cpu";
 import type { KeyboardDevice, SpectrumKey } from "../devices/keyboard";
 import type { BankedMemory } from "../devices/memory";
 import type { TapBlock } from "../files/tap";
 import { parseTape, type TapeState, tapeCatalog } from "../files/tape";
+import {
+  KEYBOARD_INSTRUCTION,
+  KEYBOARD_POLL,
+  type ServiceRom,
+} from "./serviceRom";
 import { MENU_128_POLL, supports128TapeMenu } from "./spectrum128Tape";
 
 export const TAPE_ROM_SIGNATURE = [
@@ -31,7 +36,7 @@ export class Spectrum48Tape {
     return this.canMountRom(this.memory.romIndex);
   }
   canMountRom(index: number): boolean {
-    return this.supports128Menu || this.compatible[index] === true;
+    return this.supports128Menu || this.compatible[index];
   }
   status = "No tape mounted.";
   private name: string | null = null;
@@ -47,7 +52,7 @@ export class Spectrum48Tape {
   get complete(): boolean {
     return (
       !this.typing &&
-      !this.program &&
+      !this.returnPending &&
       (!this.blocks || this.cursor === this.blocks.length)
     );
   }
@@ -63,8 +68,8 @@ export class Spectrum48Tape {
   private blocks: TapBlock[] | null = null;
   private cursor = 0;
   private runHeader: TapBlock | null = null;
-  private program: number[] | null = null;
-  private offset = 0;
+  returnPending = false;
+  private snapshot?: CpuState;
   private typing = false;
   private ready = false;
   private age = 0;
@@ -79,7 +84,7 @@ export class Spectrum48Tape {
     this.compatible = memory.romPages.map(
       (rom) =>
         TAPE_ROM_SIGNATURE.every((b, i) => rom[0x053f + i] === b) &&
-        [0xfd, 0xcb, 0x02, 0x5e].every((b, i) => rom[0x10a8 + i] === b),
+        KEYBOARD_INSTRUCTION.every((b, i) => rom[KEYBOARD_POLL + i] === b),
     );
     this.supports128Menu =
       memory.expanded &&
@@ -163,15 +168,11 @@ export class Spectrum48Tape {
     this.runHeader = null;
     this.typing = false;
     this.keyboard.release(this.owner);
-    if (clearOverlay) {
-      this.program = null;
-      this.offset = 0;
-    }
+    if (clearOverlay) this.returnPending = false;
   }
   /** Normal ROM paging must retain the mounted tape, cursor and menu key press. */
   romChanged(): void {
-    this.program = null;
-    this.offset = 0;
+    this.returnPending = false;
   }
   reset(rewind = false): void {
     this.cancel();
@@ -215,30 +216,19 @@ export class Spectrum48Tape {
       ? "Selecting 128K Tape Loader…"
       : 'Typing LOAD ""…';
   }
-  /** Called only on a CPU memory read request; undefined means normal bus data. */
-  read(address: number, opcode: boolean, cpu: Z80Cpu): number | undefined {
+  poll(address: number): void {
+    if (!this.typing) return;
     if (
-      this.typing &&
-      opcode &&
-      this.menuAutoLoad &&
-      this.memory.romIndex === 0 &&
-      address === MENU_128_POLL
+      this.menuAutoLoad
+        ? address === MENU_128_POLL && this.memory.romIndex === 0
+        : address === KEYBOARD_POLL && this.supported
     )
       this.ready = true;
-    if (!this.supported) return undefined;
-    if (opcode && address === 0x10a8 && this.typing && !this.menuAutoLoad)
-      this.ready = true;
-    if (this.program) {
-      if (address === 0x056c + this.offset) {
-        const value = this.program[this.offset++];
-        if (this.offset === this.program.length) this.program = null;
-        return value;
-      }
-      // No stack or unrelated memory reads may observe the instruction overlay.
-      return undefined;
-    }
-    if (!this.blocks || !opcode || address !== 0x056c) return undefined;
-    const state = cpu.snapshot();
+  }
+  flashLoad(cpu: Z80Cpu, rom: ServiceRom): boolean {
+    if (!this.supported || !this.blocks) return false;
+    const state = cpu.snapshot(this.snapshot);
+    this.snapshot = state;
     // The ROM entry contract keeps the request in AF'. Custom loaders can
     // enter here with their own return address, bypassing the ROM cleanup.
     // RET must use the real stack rather than require a particular caller.
@@ -273,28 +263,12 @@ export class Spectrum48Tape {
     } else if (block) reason = "Tape block flag mismatch";
     const ix = (state.ix + copied) & 0xffff,
       remaining = (length - copied) & 0xffff;
-    // EX AF,AF'; LD IX,result; LD DE,remainder; LD A,result; CP 1; RET.
-    // RET reaches either the ROM cleanup or the custom loader on the real stack.
-    this.program = [
-      0x08,
-      0xdd,
-      0x21,
-      ix & 255,
-      ix >>> 8,
-      0x11,
-      remaining & 255,
-      remaining >>> 8,
-      0x3e,
-      success ? 0 : 1,
-      0xfe,
-      0x01,
-      0xc9,
-    ];
-    this.offset = 1;
+    rom.tapeResult(ix, remaining, success);
+    this.returnPending = true;
     this.lastBlockSucceeded = success;
     this.status = success
       ? `Block ${this.cursor}/${this.blocks.length} loaded${this.cursor === this.blocks.length ? "; end of tape" : ""}.`
       : `${reason} (block ${this.cursor}).`;
-    return this.program[0];
+    return true;
   }
 }

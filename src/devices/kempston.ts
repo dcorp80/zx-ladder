@@ -44,6 +44,9 @@ export class KempstonDevice implements Device {
   y = 0;
   buttons = 0;
   mouseAccessed = false;
+  readonly ioReadObservers = [
+    { lowByte: 0xdf, observe: (address: number) => this.observeRead(address) },
+  ];
   constructor(private readonly dos: () => boolean) {
     this.io = [
       {
@@ -123,5 +126,8 @@ export class KempstonDevice implements Device {
     this.input({ action: "release" });
     this.x = this.y = 0;
     this.mouseAccessed = false;
+  }
+  clearButtons(): void {
+    this.buttons = 0;
   }
 }

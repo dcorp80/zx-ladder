@@ -1,7 +1,10 @@
+import type { Z80Cpu } from "@dcorp80/z80cpu";
+
 export interface MemoryClaim {
   start: number;
   end: number;
   read(address: number): number;
+  readCpu?(address: number): number;
   write(address: number, value: number): void;
 }
 /** Conditional overlays; callbacks may inspect device/CPU state through closures.
@@ -37,11 +40,31 @@ export interface ClockHook {
   phase: number;
   tick(context: ClockContext): void;
 }
+export interface IoReadObserver {
+  lowByte: number;
+  observe(address: number): void;
+}
+type CpuRead = (
+  address: number,
+  opcode: boolean,
+  cpu: Z80Cpu,
+) => number | undefined;
+/** Qualified CPU reads, decoded by high address byte before normal memory. */
+export interface CpuReadClaim {
+  firstPage: number;
+  lastPage: number;
+  opcodeOnly?: boolean;
+  read: CpuRead;
+}
 export interface Device {
   readonly id: string;
   readonly memory?: readonly MemoryClaim[];
+  readonly cpuReads?: readonly CpuReadClaim[];
+  readonly interruptAcknowledge?: () => void;
   readonly memoryInterceptors?: readonly MemoryInterceptor[];
   readonly io?: readonly IoClaim[];
+  /** Passive CPU reads by low port byte, independent of which device drives data. */
+  readonly ioReadObservers?: readonly IoReadObserver[];
   readonly clock?: readonly ClockHook[];
 }
 
@@ -52,10 +75,18 @@ export class DeviceBus {
     () => [],
   );
   private readonly directMemory: (MemoryClaim | undefined)[] = new Array(256);
+  private readonly directCpuMemory = new Array<MemoryClaim["read"] | undefined>(
+    256,
+  );
   private readonly interceptors: (MemoryInterceptor[] | undefined)[] =
     new Array(256);
+  private readonly opcodeReads = new Array<CpuRead | undefined>(256);
+  private readonly dataReads = new Array<CpuRead | undefined>(256);
   private readonly ports: IoClaim[][] = Array.from({ length: 256 }, () => []);
+  private readonly ioReadObservers: (IoReadObserver[] | undefined)[] =
+    new Array(256);
   readonly clocks: ClockHook[] = [];
+  private readonly interruptObservers: (() => void)[] = [];
 
   constructor(devices: readonly Device[]) {
     const ranges: MemoryClaim[] = [];
@@ -75,8 +106,25 @@ export class DeviceBus {
         if (ranges.some((r) => m.start <= r.end && m.end >= r.start))
           throw new Error("Overlapping memory claims");
         ranges.push(m);
-        for (let page = m.start >>> 8; page <= m.end >>> 8; page++)
+        const cpuRead = (m.readCpu ?? m.read).bind(m);
+        for (let page = m.start >>> 8; page <= m.end >>> 8; page++) {
           this.memoryPages[page].push(m);
+          this.directCpuMemory[page] = cpuRead;
+        }
+      }
+      if (d.interruptAcknowledge)
+        this.interruptObservers.push(d.interruptAcknowledge);
+      for (const claim of d.cpuReads ?? []) {
+        if (
+          !Number.isInteger(claim.firstPage) ||
+          !Number.isInteger(claim.lastPage) ||
+          claim.firstPage < 0 ||
+          claim.lastPage > 255 ||
+          claim.firstPage > claim.lastPage
+        )
+          throw new RangeError("Invalid CPU read pages");
+        this.registerCpuRead(this.opcodeReads, claim);
+        if (!claim.opcodeOnly) this.registerCpuRead(this.dataReads, claim);
       }
       for (const interceptor of d.memoryInterceptors ?? []) {
         if (
@@ -143,6 +191,14 @@ export class DeviceBus {
           this.ports[low].push(port);
         }
       }
+      for (const observer of d.ioReadObservers ?? []) {
+        const { lowByte } = observer;
+        if (!Number.isInteger(lowByte) || lowByte < 0 || lowByte > 255)
+          throw new RangeError("Invalid I/O observer port");
+        const bucket = this.ioReadObservers[lowByte] ?? [];
+        this.ioReadObservers[lowByte] = bucket;
+        bucket.push(observer);
+      }
       for (const hook of d.clock ?? []) {
         if (
           !Number.isInteger(hook.divider) ||
@@ -165,6 +221,7 @@ export class DeviceBus {
         claim.end >= page * 256 + 255
       )
         this.directMemory[page] = claim;
+      else this.directCpuMemory[page] = undefined;
       this.interceptors[page]?.sort(
         (a, b) => (b.priority ?? 0) - (a.priority ?? 0),
       );
@@ -172,13 +229,43 @@ export class DeviceBus {
     for (const bucket of this.ports)
       bucket.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
   }
+  private registerCpuRead(
+    table: (CpuRead | undefined)[],
+    claim: CpuReadClaim,
+  ): void {
+    const read = claim.read;
+    for (let page = claim.firstPage; page <= claim.lastPage; page++) {
+      const previous = table[page];
+      // A paging observer registered first can change the source for this same fetch.
+      table[page] = previous
+        ? (address, opcode, cpu) =>
+            previous(address, opcode, cpu) ?? read(address, opcode, cpu)
+        : read;
+    }
+  }
+  readCpuMemory(address: number, opcode: boolean, cpu: Z80Cpu): number {
+    const page = address >>> 8;
+    const read = (opcode ? this.opcodeReads : this.dataReads)[page];
+    if (read) {
+      const byte = read(address, opcode, cpu);
+      if (byte !== undefined) return byte & 255;
+    }
+    const direct = this.directCpuMemory[page];
+    return direct
+      ? direct(address) & 255
+      : this.readInterceptedMemory(address, page, true);
+  }
   readMemory(address: number): number {
     const page = address >>> 8;
     const direct = this.directMemory[page];
     if (direct) return direct.read(address) & 255;
     return this.readInterceptedMemory(address, page);
   }
-  private readInterceptedMemory(address: number, page: number): number {
+  private readInterceptedMemory(
+    address: number,
+    page: number,
+    cpu = false,
+  ): number {
     const interceptors = this.interceptors[page];
     if (interceptors) {
       for (const interceptor of interceptors) {
@@ -188,7 +275,8 @@ export class DeviceBus {
       }
     }
     for (const m of this.memoryPages[page])
-      if (address >= m.start && address <= m.end) return m.read(address) & 255;
+      if (address >= m.start && address <= m.end)
+        return (cpu && m.readCpu ? m.readCpu(address) : m.read(address)) & 255;
     return 255;
   }
   writeMemory(address: number, value: number): void {
@@ -218,6 +306,14 @@ export class DeviceBus {
         m.write(address, value & 255);
         return;
       }
+  }
+  acknowledgeInterrupt(): void {
+    for (const observe of this.interruptObservers) observe();
+  }
+  readCpuIo(address: number): number {
+    const observers = this.ioReadObservers[address & 255];
+    if (observers) for (const observer of observers) observer.observe(address);
+    return this.readIo(address);
   }
   readIo(address: number): number {
     let data = 255;

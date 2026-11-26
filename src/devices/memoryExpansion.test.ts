@@ -199,7 +199,7 @@ it("recognizes the active physical ROM and disables helpers after paging away", 
   m.keyboard.setHiddenCapsLock(true);
   m.mcu.write(0);
   expect(m.tape.supported).toBe(false);
-  expect(m.tape.read(0x056c, true, m.cpu)).toBeUndefined();
+  expect(m.bus.readCpuMemory(0x056c, true, m.cpu)).toBe(pair[0x056c]);
   expect(m.keyboard.romCapsLock).toBeUndefined();
 });
 

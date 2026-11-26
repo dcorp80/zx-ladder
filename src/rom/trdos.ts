@@ -1,24 +1,55 @@
-import type { Z80Cpu } from "@dcorp80/z80cpu";
+import type { CpuState, Z80Cpu } from "@dcorp80/z80cpu";
 import type { BetaDisk, DiskDrive } from "../devices/betaDisk";
 import type { BankedMemory } from "../devices/memory";
-import { type TrdFile, trdBasic } from "../files/trd";
+import {
+  basicTape,
+  dosLauncher,
+  type TrdFile,
+  trdBasic,
+  trdBoot,
+} from "../files/trd";
+import type { ServiceRom } from "./serviceRom";
 export const ROM_REQUIRED = "You need to provide TR-DOS ROM";
-/** CPU-only instruction overlay. Returns execute on the real stack. */
+/** Host side of ROM-free DOS commands and disk startup. */
 export class TrdosService {
-  private program: number[] = [];
-  private base = 0;
-  private offset = 0;
-  prepareBasic?: TrdFile;
-  prepareDrive: DiskDrive = 0;
+  private snapshot?: CpuState;
+  private prepareBasic?: TrdFile;
+  private prepareDrive: DiskDrive = 0;
   constructor(
     private memory: BankedMemory,
     private disk: BetaDisk,
+    private readonly startDiskTape: (bytes: Uint8Array) => void,
   ) {}
+  mount(
+    bytes: Uint8Array,
+    id: string,
+    name: string,
+    autoRun = true,
+    dirty = false,
+    drive: DiskDrive = 0,
+  ): void {
+    this.disk.mount(bytes, id, name, drive);
+    this.disk.setDirty(drive, dirty);
+    if (autoRun) {
+      const boot = trdBoot(this.disk.stateFor(drive).catalog);
+      if (boot) this.run(boot.index, drive);
+    }
+  }
+  run(index: number, drive: DiskDrive = 0): void {
+    const file = this.disk
+      .stateFor(drive)
+      .catalog.find((f) => f.index === index && f.ext === "B");
+    if (!file) throw new Error("BASIC file is no longer on the disk.");
+    const tape = this.disk.rom
+      ? dosLauncher(file.name, drive)
+      : basicTape(this.disk.imageFor(drive), file);
+    this.startDiskTape(tape);
+    this.disk.selectDrive(drive);
+    this.prepareBasic = this.disk.rom ? undefined : file;
+    this.prepareDrive = drive;
+  }
   reset() {
-    this.program = [];
-    this.offset = 0;
     this.prepareBasic = undefined;
-    this.ramProgram = [];
   }
   private word(a: number) {
     return this.memory.read(a) | (this.memory.read(a + 1) << 8);
@@ -61,21 +92,12 @@ export class TrdosService {
     this.memory.write(0x5d19, this.prepareDrive);
     this.memory.write(0x5d16, this.disk.system);
   }
-  read(address: number, opcode: boolean, cpu: Z80Cpu): number | undefined {
-    if (this.program.length && address === this.base + this.offset) {
-      const value = this.program[this.offset++];
-      if (this.offset === this.program.length) this.program = [];
-      return value;
-    }
-    if (!this.disk.dosEnabled || this.disk.rom) return undefined;
-    if (!opcode) {
-      if (address < 0x4000) this.required();
-      return undefined;
-    }
+  execute(address: number, cpu: Z80Cpu, rom: ServiceRom): number {
     if (address !== 0x3d03 && address !== 0x3d13 && address !== 0x3d21)
       this.required();
-    const state = cpu.snapshot(),
-      r = { ...state.main };
+    const state = cpu.snapshot(this.snapshot);
+    this.snapshot = state;
+    const r = state.main;
     let error = 0;
     const command = r.c;
     // Drive selection must work when the previously selected drive is empty.
@@ -120,17 +142,21 @@ export class TrdosService {
             error = 5;
             break;
           }
-          if (r.c === 6 && offset + count > this.disk.image.length) {
-            const expanded = new Uint8Array(offset + count);
-            expanded.set(this.disk.image);
-            this.disk.bytes = expanded;
+          let image = this.disk.image;
+          if (command === 5) {
+            for (let i = 0; i < count; i++)
+              this.memory.write(hl + i, image[offset + i] ?? 0);
+          } else {
+            if (offset + count > image.length) {
+              const expanded = new Uint8Array(offset + count);
+              expanded.set(image);
+              this.disk.bytes = expanded;
+              image = expanded;
+            }
+            for (let i = 0; i < count; i++)
+              image[offset + i] = this.memory.read(hl + i);
+            this.disk.changed();
           }
-          for (let i = 0; i < count; i++) {
-            if (r.c === 5)
-              this.memory.write(hl + i, this.disk.image[offset + i] ?? 0);
-            else this.disk.image[offset + i] = this.memory.read(hl + i);
-          }
-          if (r.c === 6) this.disk.changed();
           const next = sector + r.b;
           r.d = Math.floor(next / 16);
           r.e = next % 16;
@@ -210,42 +236,9 @@ export class TrdosService {
       r.a = error;
       r.f = error ? 1 : 0x40;
     }
-    // DI; JP 4000. RAM fetch pages DOS out; the CPU-only overlay does not
-    // overwrite screen RAM. Restore register outputs and RET through real stack.
-    const ram = [
-      0x21,
-      r.f,
-      r.a,
-      0xe5,
-      0xf1,
-      0x01,
-      r.c,
-      r.b,
-      0x11,
-      r.e,
-      r.d,
-      0x21,
-      r.l,
-      r.h,
-      ...(state.iff1 ? [0xfb] : []),
-      0xc9,
-    ];
-    this.program = [0xf3, 0xc3, 0x00, 0x40];
-    this.base = address;
-    this.offset = 1;
-    this.ramProgram = ram;
-    return this.program[0];
+    return rom.dosResult(r, state.iff1);
   }
-  private ramProgram: number[] = [];
-  fetchRam(address: number, opcode: boolean) {
-    if (address === 0x4000 && opcode && this.ramProgram.length) {
-      this.program = this.ramProgram;
-      this.ramProgram = [];
-      this.base = address;
-      this.offset = 0;
-    }
-  }
-  private required(): never {
+  required(): never {
     this.disk.romRequired = true;
     throw new Error(ROM_REQUIRED);
   }
