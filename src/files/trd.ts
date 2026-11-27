@@ -13,6 +13,17 @@ export interface TrdGeometry {
   tracks: number;
   sides: number;
 }
+export function createTrd(): Uint8Array {
+  const bytes = new Uint8Array(640 * 1024);
+  const freeSectors = bytes.length / 256 - 16; // The catalog and system sector occupy the first track side.
+  bytes[0x8e2] = 1; // First free sector is sector 0 on logical track 1.
+  bytes[0x8e3] = 0x16; // 80 tracks, double-sided.
+  bytes[0x8e5] = freeSectors & 255;
+  bytes[0x8e6] = freeSectors >>> 8;
+  bytes[0x8e7] = 0x10; // TR-DOS identifier.
+  bytes.fill(32, 0x8f5, 0x8fd); // Unnamed volume, padded with spaces.
+  return bytes;
+}
 export function trdGeometry(bytes: Uint8Array): TrdGeometry {
   const types: Record<number, TrdGeometry> = {
     22: { tracks: 80, sides: 2 },

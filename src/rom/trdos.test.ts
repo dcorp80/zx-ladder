@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { expect, it } from "vitest";
+import { StepId } from "@dcorp80/z80cpu";
+import { expect, it, vi } from "vitest";
 import { createMachine } from "../machine/machine";
 import { diskFixture } from "../test/trd";
 
@@ -95,6 +96,54 @@ it("switches before the same fetch, gates helpers, and retries unsupported fetch
   expect(m.memory.read(0x8000)).toBe(42);
   expect(m.disk.romRequired).toBe(false);
 });
+it.each([false, true])(
+  "pages the DOS ROM on the Magic vector fetch from 128K ROM0 (turbo=%s)",
+  (cpu7) => {
+    const pair = new Uint8Array(32768);
+    // LD SP,FF00; JP 0065; HALT leaves the interrupted PC at 0066.
+    pair.set([0x31, 0, 0xff, 0xc3, 0x65, 0]);
+    pair.set([0x76, 0x3e, 13, 0x32, 1, 0x80, 0x76], 0x65);
+    const dos = new Uint8Array(16384);
+    // LD HL,8000; LD (HL),42; JP to a RAM RETN, which releases DOS paging.
+    dos.set([0x21, 0, 0x80, 0x36, 42, 0xc3, 0, 0x90], 0x66);
+    const m = createMachine({ rom: pair, cpu7 });
+    m.memory.write(0x9000, 0xed);
+    m.memory.write(0x9001, 0x45);
+    m.setDosRom(dos);
+    for (let i = 0; i < 500; i++) {
+      if (m.cpu.bus.addr === 0x66 && m.cpu.nextStep === StepId.M1_T2_0) break;
+      m.advancePixels(1);
+    }
+    expect(m.cpu.bus.addr).toBe(0x66);
+    expect(m.cpu.nextStep).toBe(StepId.M1_T2_0);
+    expect(m.cpu.bus.nHALT).toBe(0);
+    const fetches: [StepId, number][] = [];
+    const read = m.bus.readCpuMemory.bind(m.bus);
+    vi.spyOn(m.bus, "readCpuMemory").mockImplementation(
+      (address, opcode, cpu) => {
+        const byte = read(address, opcode, cpu);
+        if (opcode && address === 0x66) fetches.push([cpu.nextStep, byte]);
+        return byte;
+      },
+    );
+
+    m.pressDiskMagic();
+    expect(m.cpu.snapshot().nmiPending).toBe(true);
+    expect(m.disk.dosEnabled).toBe(false);
+    m.advancePixels(500);
+
+    expect(fetches).toEqual([
+      [StepId.M1_T2_0, 0x3e], // Ordinary HALT fetch already in progress.
+      [StepId.NMI_M1_T2_0, 0x3e], // Throwaway NMI fetch at the interrupted PC.
+      [StepId.M1_T2_0, 0x21], // The real vector fetch from TR-DOS.
+      [StepId.M1_T2_0, 0x3e], // RETN returns to Spectrum ROM at the same address.
+    ]);
+    expect(m.memory.read(0x8000)).toBe(42);
+    expect(m.memory.read(0x8001)).toBe(13);
+    expect(m.cpu.snapshot().sp).toBe(0xff00);
+    expect(m.disk.dosEnabled).toBe(false);
+  },
+);
 it.each([false, true])(
   "BASIC 15619 loads CODE through ROM-free 3D03 (turbo=%s)",
   (cpu7) => {

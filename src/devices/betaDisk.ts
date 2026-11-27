@@ -1,4 +1,6 @@
+import { StepId, type Z80Cpu } from "@dcorp80/z80cpu";
 import {
+  createTrd,
   type TrdFile,
   type TrdGeometry,
   trdBasic,
@@ -13,6 +15,12 @@ const SECTORS_PER_SIDE = 16;
 const SECTOR_BYTES = 256;
 // At 250 kbit/s a byte takes 32 µs, or 224 slots of the 7 MHz machine clock.
 const DISK_BYTE_TICKS = 224;
+
+enum MagicState {
+  Idle,
+  AwaitingGuestFetch,
+  AwaitingVector,
+}
 
 interface DriveMedia {
   bytes?: Uint8Array;
@@ -40,6 +48,25 @@ export class BetaDisk implements Device {
     return undefined;
   };
   readonly cpuReads = [
+    {
+      firstPage: 0,
+      lastPage: 0,
+      opcodeOnly: true,
+      read: (address: number, _opcode: boolean, cpu: Z80Cpu) => {
+        // NMI can be requested during an ordinary fetch at 0066h or issue
+        // its throwaway M1 there. Only the vector opcode consumes Magic.
+        if (
+          address === 0x0066 &&
+          this.magic === MagicState.AwaitingVector &&
+          !cpu.ctl.nmiFf &&
+          cpu.nextStep !== StepId.NMI_M1_T2_0
+        ) {
+          this.magic = MagicState.Idle;
+          this.dosEnabled = true;
+        }
+        return undefined;
+      },
+    },
     {
       firstPage: 0x3d,
       lastPage: 0x3d,
@@ -93,6 +120,10 @@ export class BetaDisk implements Device {
     if (this.selected) this.selected.dirty = value;
   }
   romRequired = false;
+  private magic = MagicState.Idle;
+  get waitingForMagicFetch(): boolean {
+    return this.magic === MagicState.AwaitingGuestFetch;
+  }
   private dosActive = false;
   get dosEnabled(): boolean {
     return this.dosActive;
@@ -115,6 +146,17 @@ export class BetaDisk implements Device {
     ) {
       this.dosEnabled = true;
     }
+  }
+  pressMagic(cpu: Z80Cpu, waitForGuestFetch: boolean): void {
+    if (!this.rom || this.magic !== MagicState.Idle || cpu.ctl.nmiAck) return;
+    if (!this.media[0].bytes) this.createDisk(0);
+    if (waitForGuestFetch) this.magic = MagicState.AwaitingGuestFetch;
+    else this.signalMagic(cpu);
+  }
+  signalMagic(cpu: Z80Cpu): void {
+    if (cpu.ctl.nmiAck) return; // The Z80 ignores a second edge during NMI acknowledge.
+    this.magic = MagicState.AwaitingVector;
+    cpu.nmi();
   }
   rom?: number[];
   track = 0;
@@ -222,6 +264,10 @@ export class BetaDisk implements Device {
   setDirty(drive: DiskDrive, dirty: boolean): void {
     this.media[drive].dirty = dirty;
   }
+  createDisk(drive: DiskDrive): void {
+    const letter = drive === 0 ? "a" : "b";
+    this.mount(createTrd(), `blank:${letter}`, `blank-${letter}.trd`, drive);
+  }
   mount(bytes: Uint8Array, id: string, name: string, drive: DiskDrive = 0) {
     const geometry = trdGeometry(bytes);
     const media = this.media[drive];
@@ -241,6 +287,7 @@ export class BetaDisk implements Device {
     this.media[drive] = this.emptyMedia();
   }
   reset() {
+    this.magic = MagicState.Idle;
     this.dosEnabled = false;
     this.resetController();
   }
@@ -261,7 +308,8 @@ export class BetaDisk implements Device {
     if (bytes !== null && bytes.length !== 16384)
       throw new Error("TR-DOS ROM must be exactly 16 KiB.");
     this.rom = bytes === null ? undefined : Array.from(bytes);
-    if (bytes !== null) this.romRequired = false;
+    if (bytes === null) this.magic = MagicState.Idle;
+    else this.romRequired = false;
     this.paging?.registerRom(ExtensionRom.Disk, this.rom);
     if (this.dosActive)
       this.paging?.selectGuestRom(this.rom ? ExtensionRom.Disk : undefined);

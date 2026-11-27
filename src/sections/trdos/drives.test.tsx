@@ -40,6 +40,48 @@ async function setup() {
   return { store, view, machine: store.machine() as Machine };
 }
 
+it("creates blanks in either drive and protects modified disks on replacement", async () => {
+  const { store, view, machine } = await setup();
+  try {
+    const a = within(view.getByRole("group", { name: "Drive A" }));
+    const b = within(view.getByRole("group", { name: "Drive B" }));
+    fireEvent.click(b.getByRole("button", { name: "New" }));
+    await waitFor(() => expect(b.getByText("blank-b.trd")).toBeInTheDocument());
+    expect(a.getByText(/No disk mounted/)).toBeInTheDocument();
+    const newB = b.getByRole("button", { name: "New" });
+    expect(b.getByRole("button", { name: "Eject" }).parentElement).toBe(
+      newB.parentElement,
+    );
+    expect(b.getByRole("button", { name: "Download TRD" }).parentElement).toBe(
+      newB.parentElement,
+    );
+    fireEvent.click(a.getByRole("button", { name: "New" }));
+    await waitFor(() => expect(a.getByText("blank-a.trd")).toBeInTheDocument());
+    expect(store.files()).toHaveLength(0);
+
+    machine.disk.selectDrive(1);
+    machine.disk.image[5000] = 42;
+    machine.disk.changed();
+    store.refresh();
+    fireEvent.click(newB);
+    await waitFor(() => expect(store.diskChangePendingDrive()).toBe(1));
+    fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(newB).toBeEnabled());
+    expect(machine.disk.imageFor(1)[5000]).toBe(42);
+    expect(machine.disk.imageFor(0)[5000]).toBe(0);
+
+    fireEvent.click(newB);
+    await waitFor(() => expect(store.diskChangePendingDrive()).toBe(1));
+    fireEvent.click(view.getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(newB).toBeEnabled());
+    expect(machine.disk.imageFor(1)[5000]).toBe(0);
+    expect(store.disks()?.[1].dirty).toBe(false);
+  } finally {
+    view.unmount();
+    store.dispose();
+  }
+});
+
 it("mounts each Files row into the requested drive without resetting or running", async () => {
   const { store, view, machine } = await setup();
   try {

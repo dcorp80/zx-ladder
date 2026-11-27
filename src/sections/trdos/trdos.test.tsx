@@ -33,6 +33,83 @@ async function seedMedia(
     },
   ]);
 }
+it("patches only 3C30h–3C32h of the active TR-DOS ROM and restores the patch after reload", async () => {
+  const backend = new MemoryBackend({
+    persistent: true,
+    initial: { name: "spectrum.rom", bytes: new Uint8Array(32768) },
+  });
+  const runtime = {
+    backend,
+    machineFactory: createMachine,
+    hostLoopFactory: () => makeFakeLoop(),
+  };
+  const mount = async () => {
+    const store = await createAppStore(runtime);
+    const view = render(() => (
+      <StoreProvider value={store}>
+        <TrdosSection />
+      </StoreProvider>
+    ));
+    return { store, view };
+  };
+
+  const source = new Uint8Array(16384).fill(0xff);
+  const expected = source.slice();
+  expected.set([0xdb, 0x1f, 0xc9], 0x3c30);
+  const { store, view } = await mount();
+  try {
+    expect(view.queryByRole("button", { name: "Patch ROM" })).toBeNull();
+    await store.importDosRom(file("trdos.rom", source));
+    const original = store.dosRom();
+    const machine = store.machine() as Machine;
+    machine.disk.dosEnabled = true;
+    const patch = view.getByRole("button", { name: "Patch ROM" });
+    expect(view.getByRole("button", { name: "Remove ROM" })).toAppearBefore(
+      patch,
+    );
+    expect(patch).toBeEnabled();
+    expect(patch.parentElement).toHaveAttribute(
+      "title",
+      expect.stringContaining("3C30h–3C32h. DB 1F C9"),
+    );
+
+    fireEvent.click(patch);
+    await waitFor(() => expect(store.filesBusy()).toBe(false));
+    expect(patch).toBeDisabled();
+    expect(patch.parentElement).toHaveAttribute(
+      "title",
+      expect.stringContaining("Already patched."),
+    );
+    expect(original?.bytes).toEqual(source);
+    expect(store.machine()).toBe(machine);
+    expect(machine.memory.read(0x3c30)).toBe(0xdb);
+    expect(machine.memory.read(0x3c31)).toBe(0x1f);
+    expect(machine.memory.read(0x3c32)).toBe(0xc9);
+    expect(await backend.loadRom("trdos")).toMatchObject({
+      name: "trdos.rom",
+      bytes: expected,
+    });
+  } finally {
+    view.unmount();
+    store.dispose();
+  }
+
+  const restored = await mount();
+  try {
+    expect(restored.store.dosRom()?.bytes).toEqual(expected);
+    expect(
+      restored.view.getByRole("button", { name: "Patch ROM" }),
+    ).toBeDisabled();
+    await restored.store.removeDosRom();
+    expect(
+      restored.view.queryByRole("button", { name: "Patch ROM" }),
+    ).toBeNull();
+  } finally {
+    restored.view.unmount();
+    restored.store.dispose();
+  }
+});
+
 it("shows catalog, protects dirty deletion, retains media on cold boot and persists independent ROM", async () => {
   const backend = new MemoryBackend({
     persistent: true,
@@ -56,6 +133,14 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     </StoreProvider>
   ));
   try {
+    const magic = mounted.getByRole("button", { name: "Magic" });
+    expect(magic).toBeDisabled();
+    expect(mounted.getByRole("group", { name: "Drive B" })).toAppearBefore(
+      magic,
+    );
+    expect(magic).toAppearBefore(
+      mounted.getByRole("heading", { name: "TR-DOS ROM" }),
+    );
     const id = store.files()[0].id;
     await store.loadFile(id);
     expect(mounted.getByText("boot.B")).toBeInTheDocument();
@@ -83,6 +168,10 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     expect(store.files()).toHaveLength(0);
     expect(store.disk()?.id).toBe("");
     await store.importDosRom(file("trdos.rom", new Uint8Array(16384)));
+    expect(magic).toBeEnabled();
+    fireEvent.click(magic);
+    expect((store.machine() as Machine).cpu.snapshot().nmiPending).toBe(true);
+    await waitFor(() => expect(store.disks()?.[0].name).toBe("blank-a.trd"));
     expect((await backend.loadRom())?.name).toBe("48.rom");
     expect((await backend.loadRom("trdos"))?.name).toBe("trdos.rom");
     const restored = await createAppStore({
@@ -101,6 +190,7 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     store.refresh();
     fireEvent.click(mounted.getByRole("button", { name: "Remove ROM" }));
     await waitFor(() => expect(store.dosRom()).toBeNull());
+    expect(magic).toBeDisabled();
     expect(
       mounted.queryByRole("button", { name: "Remove ROM" }),
     ).not.toBeInTheDocument();

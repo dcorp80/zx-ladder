@@ -53,6 +53,8 @@ export type Command =
   | { type: "tapeRun"; index: number }
   | { type: "tapeEject" }
   | { type: "dosRom"; bytes: Uint8Array | null }
+  | { type: "diskMagic" }
+  | { type: "diskCreate"; drive: DiskDrive }
   | {
       type: "diskMount";
       bytes: Uint8Array;

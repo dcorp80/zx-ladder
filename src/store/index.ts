@@ -34,7 +34,7 @@ import type { RasterTiming } from "../machine/config";
 import { createMachine } from "../machine/machine";
 import { loadBundledRom } from "../rom/bundledRom";
 import { normalizeRomPair, replaceRomPage } from "../rom/romPair";
-import { ROM_REQUIRED } from "../rom/trdos";
+import { hasDosRomPatch, ROM_REQUIRED, withDosRomPatch } from "../rom/trdos";
 import { createHostLoop } from "../runloop/hostLoop";
 import {
   openDefaultBackend,
@@ -65,6 +65,8 @@ export interface MachineLike {
   readonly diskState?: DiskState;
   readonly diskStates?: readonly [DiskState, DiskState];
   setDosRom?(bytes: Uint8Array | null): void | Promise<void>;
+  pressDiskMagic?(): void | Promise<void>;
+  createDisk?(drive: DiskDrive): void | Promise<void>;
   mountDisk?(
     bytes: Uint8Array,
     id: string,
@@ -187,12 +189,16 @@ export interface Store {
   seekTape(index: number): Promise<void>;
   ejectTape(): Promise<void>;
   readonly dosRom: Accessor<RomRecord | null>;
+  readonly dosRomPatched: Accessor<boolean>;
   readonly dosRomStatus: Accessor<string>;
   readonly diskChangePending: Accessor<boolean>;
   readonly diskChangePendingDrive: Accessor<DiskDrive | null>;
   resolveDiskChange(choice: "download" | "discard" | "cancel"): void;
   importDosRom(file: File): Promise<void>;
   removeDosRom(): Promise<void>;
+  patchDosRom(): Promise<void>;
+  pressDiskMagic(): Promise<void>;
+  createDisk(drive: DiskDrive): Promise<void>;
   ejectDisk(drive?: DiskDrive): Promise<void>;
   downloadDisk(drive?: DiskDrive): Promise<void>;
   runDisk(index: number, drive?: DiskDrive): Promise<void>;
@@ -331,6 +337,10 @@ export async function createAppStore(
     const [disks, setDisks] = createSignal<readonly [DiskState, DiskState]>();
     const [tape, setTape] = createSignal<TapeState>();
     const [dosRom, setDosRom] = createSignal<RomRecord | null>(null);
+    const dosRomPatched = () => {
+      const record = dosRom();
+      return record !== null && hasDosRomPatch(record.bytes);
+    };
     const [dosRomStatus, setDosRomStatus] = createSignal(
       "No ROM selected · basic loading available without ROM",
     );
@@ -749,6 +759,23 @@ export async function createAppStore(
       }
     };
 
+    const installDosRom = async (record: RomRecord): Promise<void> => {
+      await machine()?.setDosRom?.(record.bytes);
+      setDosRom(record);
+      setError(null);
+      refresh();
+      try {
+        await backend.saveRom(record, "trdos");
+        setDosRomStatus(
+          backend.persistent
+            ? "ROM saved in this browser"
+            : "ROM loaded for this session only",
+        );
+      } catch {
+        setDosRomStatus("ROM loaded for this session. Saving failed.");
+      }
+    };
+
     const activateRom = (record: RomRecord): boolean => installMachine(record);
     const hasMountedDisk = (active: MachineLike | null) =>
       ([0, 1] as const).some((drive) => !!driveState(active, drive)?.id);
@@ -891,11 +918,38 @@ export async function createAppStore(
       disk,
       disks,
       dosRom,
+      dosRomPatched,
       dosRomStatus,
       diskChangePending,
       diskChangePendingDrive,
       resolveDiskChange(choice) {
         resolveDiskChange?.(choice);
+      },
+      async pressDiskMagic() {
+        if (filesBusy() || !dosRom()) return;
+        try {
+          await machine()?.pressDiskMagic?.();
+          refresh();
+        } catch (cause) {
+          setError(messageForError(cause, "Beta Disk Magic failed."));
+        }
+      },
+      async createDisk(drive) {
+        if (filesBusy()) return;
+        setFilesBusy(true);
+        try {
+          const active = machine();
+          if (!active?.createDisk)
+            throw new Error("Choose a valid ROM before creating a disk.");
+          if (!(await allowDiskChange(drive))) return;
+          await active.createDisk(drive);
+          setError(null);
+        } catch (cause) {
+          setError(messageForError(cause, "Disk creation failed."));
+        } finally {
+          finishDiskAction();
+          setFilesBusy(false);
+        }
       },
       async downloadDisk(drive = 0) {
         if (filesBusy()) return;
@@ -946,21 +1000,11 @@ export async function createAppStore(
           const bytes = new Uint8Array(await file.arrayBuffer());
           if (bytes.length !== ROM_SIZE)
             throw new Error("TR-DOS ROM must be exactly 16 KiB.");
-          const record = { name: file.name, bytes, updatedAt: Date.now() };
-          await machine()?.setDosRom?.(bytes);
-          setDosRom(record);
-          setError(null);
-          refresh();
-          try {
-            await backend.saveRom(record, "trdos");
-            setDosRomStatus(
-              backend.persistent
-                ? "ROM saved in this browser"
-                : "ROM loaded for this session only",
-            );
-          } catch {
-            setDosRomStatus("ROM loaded for this session; saving failed");
-          }
+          await installDosRom({
+            name: file.name,
+            bytes,
+            updatedAt: Date.now(),
+          });
         } catch (cause) {
           setError(messageForError(cause, "TR-DOS ROM could not be loaded."));
         } finally {
@@ -986,6 +1030,22 @@ export async function createAppStore(
         } catch (cause) {
           setError(messageForError(cause, "TR-DOS ROM could not be removed."));
           if (wasRunning) store.run();
+        } finally {
+          setFilesBusy(false);
+        }
+      },
+      async patchDosRom() {
+        const record = dosRom();
+        if (filesBusy() || !record || dosRomPatched()) return;
+        setFilesBusy(true);
+        try {
+          await installDosRom({
+            ...record,
+            bytes: withDosRomPatch(record.bytes),
+            updatedAt: Date.now(),
+          });
+        } catch (cause) {
+          setError(messageForError(cause, "TR-DOS ROM could not be patched."));
         } finally {
           setFilesBusy(false);
         }

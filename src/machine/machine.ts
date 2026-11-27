@@ -500,6 +500,12 @@ export class Machine implements ClockContext {
   setDosRom(bytes: Uint8Array | null): void {
     this.disk.setRom(bytes);
   }
+  pressDiskMagic(): void {
+    this.disk.pressMagic(this.cpu, this.service.mayEnterServiceRoutine);
+  }
+  createDisk(drive: DiskDrive): void {
+    this.disk.createDisk(drive);
+  }
   mountDisk(
     bytes: Uint8Array,
     id: string,

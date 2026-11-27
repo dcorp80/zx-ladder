@@ -1,6 +1,25 @@
 import { expect, it } from "vitest";
 import { diskFixture } from "../test/trd";
-import { basicTape, trdBasic, trdBoot, trdCatalog, trdGeometry } from "./trd";
+import {
+  basicTape,
+  createTrd,
+  trdBasic,
+  trdBoot,
+  trdCatalog,
+  trdGeometry,
+} from "./trd";
+
+it("creates a formatted empty 80-track double-sided disk", () => {
+  const bytes = createTrd();
+  expect(bytes.length).toBe(655360);
+  expect(trdGeometry(bytes)).toEqual({ tracks: 80, sides: 2 });
+  expect(trdCatalog(bytes)).toEqual([]);
+  // Next free sector, next free logical track, geometry, file count,
+  // free sectors (2544 in little endian) and TR-DOS identifier.
+  expect([...bytes.subarray(0x8e1, 0x8e8)]).toEqual([
+    0, 1, 0x16, 0, 0xf0, 9, 16,
+  ]);
+});
 
 it("decodes geometry, boot selection and BASIC trailer separately from lengths", () => {
   const bytes = diskFixture(),

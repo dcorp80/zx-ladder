@@ -15,6 +15,8 @@ import { SectionFrame } from "../frame";
 export function TrdosSection() {
   const store = useStore();
   const [open, setOpen] = createSignal(0);
+  const patchHint = () =>
+    `${store.dosRomPatched() ? "Already patched. " : ""}TR-DOS ROM patch at 3C30h–3C32h. DB 1F C9 reads port 1Fh into A, then returns.`;
   const needsRom = createMemo(() =>
     store.disks()?.some((disk) => disk.romRequired),
   );
@@ -85,16 +87,16 @@ export function TrdosSection() {
                   aria-label={label}
                 >
                   <legend>{label}</legend>
-                  <Show
-                    when={disk()?.id}
-                    fallback={
-                      <p class="media-empty">
-                        No disk mounted. Mount a TRD or SCL image from Files.
-                      </p>
-                    }
-                  >
-                    <p class="media-name">{disk()?.name}</p>
-                    <div class="media-actions">
+                  <div class="media-actions">
+                    <button
+                      class="btn"
+                      type="button"
+                      disabled={store.filesBusy() || !store.machine()}
+                      onClick={() => void store.createDisk(drive)}
+                    >
+                      New
+                    </button>
+                    <Show when={disk()?.id}>
                       <button
                         class="btn"
                         type="button"
@@ -111,7 +113,17 @@ export function TrdosSection() {
                       >
                         Download TRD
                       </button>
-                    </div>
+                    </Show>
+                  </div>
+                  <Show
+                    when={disk()?.id}
+                    fallback={
+                      <p class="media-empty">
+                        No disk mounted. Mount a TRD or SCL image from Files.
+                      </p>
+                    }
+                  >
+                    <p class="media-name">{disk()?.name}</p>
                     <p class="media-status" role="status">
                       {disk()?.catalog.length ?? 0}{" "}
                       {disk()?.catalog.length === 1 ? "file" : "files"}
@@ -183,6 +195,16 @@ export function TrdosSection() {
             }}
           </For>
         </div>
+        <div class="media-actions disk-actions">
+          <button
+            class="btn"
+            type="button"
+            disabled={store.filesBusy() || !store.dosRom() || !store.machine()}
+            onClick={() => void store.pressDiskMagic()}
+          >
+            Magic
+          </button>
+        </div>
         <div class="rom-controls">
           <div class="rom-controls-heading">
             <h3>TR-DOS ROM</h3>
@@ -220,6 +242,17 @@ export function TrdosSection() {
               >
                 Remove ROM
               </button>
+              <span class="rom-patch-action" title={patchHint()}>
+                <button
+                  class="btn"
+                  type="button"
+                  aria-description={patchHint()}
+                  disabled={store.filesBusy() || store.dosRomPatched()}
+                  onClick={() => void store.patchDosRom()}
+                >
+                  Patch ROM
+                </button>
+              </span>
             </Show>
           </div>
           <p class="rom-status" role="status">

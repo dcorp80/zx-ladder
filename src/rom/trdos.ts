@@ -10,6 +10,22 @@ import {
 } from "../files/trd";
 import type { ServiceRom } from "./serviceRom";
 export const ROM_REQUIRED = "You need to provide TR-DOS ROM";
+
+const DOS_ROM_PATCH_ADDRESS = 0x3c30;
+const DOS_ROM_PATCH_BYTES = [0xdb, 0x1f, 0xc9]; // IN A,(1Fh), then RET.
+
+export function hasDosRomPatch(bytes: Uint8Array): boolean {
+  return DOS_ROM_PATCH_BYTES.every(
+    (byte, i) => bytes[DOS_ROM_PATCH_ADDRESS + i] === byte,
+  );
+}
+
+export function withDosRomPatch(bytes: Uint8Array): Uint8Array {
+  const patched = bytes.slice();
+  patched.set(DOS_ROM_PATCH_BYTES, DOS_ROM_PATCH_ADDRESS);
+  return patched;
+}
+
 /** Host side of ROM-free DOS commands and disk startup. */
 export class TrdosService {
   private snapshot?: CpuState;

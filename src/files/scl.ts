@@ -1,3 +1,5 @@
+import { createTrd } from "./trd";
+
 /** SCL stores 14-byte file descriptors followed by sector-sized payloads. */
 export function parseScl(bytes: Uint8Array) {
   if (
@@ -43,7 +45,7 @@ export function parseScl(bytes: Uint8Array) {
 /** Repack as an ordinary TRD; retain payload bytes and descriptor fields. */
 export function sclToTrd(bytes: Uint8Array): Uint8Array {
   const { files } = parseScl(bytes);
-  const trd = new Uint8Array(655360);
+  const trd = createTrd();
   let nextSector = 16;
   for (let i = 0; i < files.length; i++) {
     const { header, data } = files[i];
@@ -56,12 +58,9 @@ export function sclToTrd(bytes: Uint8Array): Uint8Array {
   }
   trd[0x8e1] = nextSector % 16;
   trd[0x8e2] = Math.floor(nextSector / 16);
-  trd[0x8e3] = 0x16;
   trd[0x8e4] = files.length;
-  const free = 2560 - nextSector;
+  const free = trd.length / 256 - nextSector;
   trd[0x8e5] = free & 255;
   trd[0x8e6] = free >>> 8;
-  trd[0x8e7] = 0x10;
-  trd.fill(32, 0x8f5, 0x8fd);
   return trd;
 }

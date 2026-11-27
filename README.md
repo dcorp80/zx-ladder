@@ -5,25 +5,13 @@ Hardware-like ZX Spectrum emulator built with Solid and the half-cycle
 
 **[Run ZX Ladder in your browser](https://dcorp80.github.io/zx-ladder/)**
 
-Version **0.8.0** — see [CHANGELOG](CHANGELOG.md). The header displays the package
-version; hover over it to see the build commit.
+Version **0.9.0** adds the Beta Disk **Magic** button, blank disk creation in
+both drives, and an optional patch for an imported TR-DOS ROM. Hover over the
+version in the app header to see the build commit. [Changelog](CHANGELOG.md).
 
-**New in 0.8.0: adjustable border colour delay and revised raster timing.**
-Video gains a saved **Border colour delay** control from −16 to +16 pixels.
-Negative values move border colours earlier; positive values move them later.
-Leave it blank to follow the preset default: one pixel for Pentagon, zero for
-Lviv. The setting changes border presentation while CPU and audio timing remain
-unchanged.
-
-Cold start uses only the CPU edges scheduled within each raster slot, and live
-Turbo changes take effect at a shared falling clock boundary. Video-preset
-changes preserve raster and symbol phase; incomplete replacement captures stay
-hidden until a complete new frame is available. Pentagon's visible crop is now
-368×304 pixels.
-
-TR-DOS disks support basic TRD and SCL loading without a TR-DOS ROM. A single
-imported disk loads into A; Files also offers Mount A, Mount B, or Load for
-explicit media selection.
+Press **New** in drive A or B to create a disk. With a TR-DOS ROM installed,
+**Magic** runs the firmware's NMI handler and supplies a blank disk if A is
+empty. Use **Download TRD** to keep the resulting image.
 [Disk support and compatibility](#tr-dos-disks).
 
 Use Node.js 24. Run `npm ci`, then `npm run dev` and open the local URL printed by Vite.
@@ -353,11 +341,10 @@ With 48K mode checked and a supported ROM1, it resets, waits for BASIC, and type
 routine clears RAM. Ordinary ROM paging retains the tape cursor, and flash copies use
 the currently selected RAM pages, including banked loads above C000.
 
-Loading is accelerated by intercepting the standard ROM
-routine: data goes directly to writable RAM, then the CPU executes temporary
-instructions and returns through the real stack, to either ROM cleanup or a
-custom RAM loader. No CPU state is restored
-and no CPU registers are assigned directly. VERIFY compares RAM and reports
+The flash loader intercepts the standard ROM tape routine. LOAD copies data to
+writable RAM, then the CPU executes the return code in Service ROM slot 3 and
+uses the guest stack to return to ROM cleanup or a custom RAM loader.
+VERIFY compares RAM and reports
 failure on mismatch. Block length/flag/checksum failures return carry clear.
 
 The library is restored after browser restart; tapes are not automatically
@@ -395,8 +382,10 @@ pause with a clear ROM-required message; add your own TR-DOS ROM to continue.
 The TR-DOS ROM is optional and is never bundled.
 
 Files offers **Mount A** and **Mount B** for TRD and SCL images. Mounting inserts
-the disk without resetting or starting the machine. Each drive has its own
-catalog, Run, Eject and Download TRD controls. The two drive panels sit side by
+the disk without resetting or starting the machine. **New** creates and mounts
+a formatted 640 KiB TRD in the chosen drive (80 tracks, two sides, 2,544 free
+sectors). Replacing a modified disk offers Download, Discard or Cancel.
+Each drive has its own catalog, Run, Eject and Download TRD controls. The two drive panels sit side by
 side in rounded panels on wide screens; drive B appears below drive A on narrow screens. Tape and
 TR-DOS use the same catalog typography, row dividers and action spacing.
 The folded header shows the mounted A/B filenames and a Run button for each drive
@@ -423,9 +412,21 @@ SCL checksum bytes may be little- or big-endian; both are accepted. Missing or
 mismatched checksums are warnings. Truncated descriptors/payloads, more than 128
 files or data exceeding disk capacity are rejected before mounting.
 
-Select a 16 KiB ROM in TR-DOS when needed; it persists independently of Spectrum
-firmware. **Remove ROM** clears the active
-and saved TR-DOS ROM while retaining both mounted disks and their changes. Execution
+Select a 16 KiB ROM in TR-DOS when needed. It persists independently of the
+Spectrum firmware and occupies ROM slot 2. **Magic** sends a Z80 NMI and pages
+in that ROM for the opcode fetch at `0066h`. The firmware controls what gets
+saved. Magic keeps existing media in both drives and creates `blank-a.trd` if
+drive A is empty. While paused, press **Run** or **Step frame** to execute the
+handler. Use **Download TRD** on the destination drive to keep the result.
+
+**Patch ROM** writes `DB 1F C9` at offsets `3C30h–3C32h` in the active
+TR-DOS ROM. The two instructions read the disk controller status into A
+(`IN A,(1Fh)`) and return (`RET`). Ladder saves the patched copy under its
+existing name. The button appears only with a supplied ROM and is disabled
+when those bytes already match. Reimporting the original file restores it.
+
+**Remove ROM** clears the active and saved TR-DOS ROM while retaining both
+mounted disks and their changes. Execution
 pauses if DOS currently owns ROM space. Without it, Ladder implements
 `#3D03` BASIC LOAD/RUN with literal filenames (including `B:name`), `*"B"` drive
 selection, and optional decimal CODE address
@@ -445,7 +446,8 @@ A supplied ROM interprets the original metadata itself.
 
 The Beta Disk controller implements sector reads/writes, seek/step, multisector
 transfers, force interrupt and synthetic read-address data. Seek is immediate,
-bytes transfer on demand, and index pulses follow emulated time. Raw-track
+bytes transfer on demand, and index pulses follow emulated time. An unfinished
+sector read expires with Lost Data and raises INTRQ. Raw-track
 formatting and timing/protection tricks are unsupported. DOS paging changes on
 opcode-fetch MREQ assertion before supplying the same opcode. Standalone 48K
 BASIC is eligible; 128K entry requires 7FFD bit 4. Fetching RAM exits DOS. DOS port

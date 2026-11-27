@@ -1,11 +1,27 @@
 import { readFileSync } from "node:fs";
+import { StepId } from "@dcorp80/z80cpu";
 import { expect, it } from "vitest";
 import { createMachine } from "../machine/machine";
-import { DOS_RETURN, KEYBOARD_POLL, TAPE_ENTRY } from "../rom/serviceRom";
+import {
+  DOS_RETURN,
+  KEYBOARD_POLL,
+  TAPE_ENTRY,
+  TAPE_RET,
+} from "../rom/serviceRom";
 import { ExtensionRom } from "./memory";
 
 const firmware = new Uint8Array(readFileSync("public/roms/48.rom"));
 const tape = new Uint8Array([5, 0, 255, 1, 2, 3, 255]);
+
+function tapeCallRom(): Uint8Array {
+  const rom = firmware.slice();
+  // SP=FF00, IX=8000, DE=3, flag=FF and carry set in AF', then CALL and HALT.
+  rom.set([
+    0x31, 0, 0xff, 0xdd, 0x21, 0, 0x80, 0x11, 3, 0, 0x3e, 255, 0x37, 0x08, 0xcd,
+    0x6c, 5, 0x76,
+  ]);
+  return rom;
+}
 
 it("pages the verified keyboard instruction for CPU fetches and restores the underlying 7FFD selection", () => {
   const pair = new Uint8Array(32768);
@@ -58,11 +74,7 @@ it("uses slot 2 for a supplied DOS image and slot 3 only for a supported ROM-fre
 it.each([false, true])(
   "resumes an interrupted tape routine through the real Z80 stack (turbo=%s)",
   (cpu7) => {
-    const rom = firmware.slice();
-    rom.set([
-      0x31, 0, 0xff, 0xdd, 0x21, 0, 0x80, 0x11, 3, 0, 0x3e, 255, 0x37, 0x08,
-      0xcd, 0x6c, 5, 0x76,
-    ]);
+    const rom = tapeCallRom();
     // The handler in Spectrum ROM records that it ran, then executes RETN.
     rom.set([0xf5, 0x3e, 0x5a, 0x32, 0, 0x91, 0xf1, 0xed, 0x45], 0x66);
     const m = createMachine({ rom, cpu7 });
@@ -86,6 +98,42 @@ it.each([false, true])(
     });
     expect(m.cpu.bus.nHALT).toBe(0);
     expect(m.memory.cpuRomSlot).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  "Magic saves the guest return address and completed flash load (turbo=%s)",
+  (cpu7) => {
+    const rom = tapeCallRom();
+    const dos = new Uint8Array(16384);
+    dos.set([0xc3, 0, 0x90], 0x66);
+    for (const fetch of [TAPE_ENTRY, TAPE_ENTRY + 5, TAPE_RET]) {
+      const m = createMachine({ rom, cpu7 });
+      m.setDosRom(dos);
+      m.mountTape(tape, "magic.tap");
+      // RAM handler records the NMI return PC while preserving HL and the stack.
+      [0xe3, 0x22, 0, 0x91, 0xe3, 0xed, 0x45].forEach((byte, i) => {
+        m.memory.write(0x9000 + i, byte);
+      });
+      for (let i = 0; i < 1000; i++) {
+        if (m.cpu.bus.addr === fetch && m.cpu.nextStep === StepId.M1_T2_0)
+          break;
+        m.advancePixels(1);
+      }
+      expect(m.cpu.bus.addr).toBe(fetch);
+      expect(m.cpu.nextStep).toBe(StepId.M1_T2_0);
+      m.pressDiskMagic();
+      m.advancePixels(1500);
+      expect(m.memory.read(0x9100) | (m.memory.read(0x9101) << 8)).toBe(0x11);
+      expect(m.memory.read(0x8002)).toBe(3);
+      expect(m.tapeState.cursor).toBe(1);
+      expect(m.cpu.snapshot()).toMatchObject({
+        ix: 0x8003,
+        sp: 0xff00,
+        main: { d: 0, e: 0 },
+      });
+      expect(m.cpu.bus.nHALT).toBe(0);
+    }
   },
 );
 

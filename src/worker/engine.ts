@@ -407,6 +407,12 @@ export class WorkerEngine {
         case "dosRom":
           m.setDosRom(c.bytes);
           break;
+        case "diskMagic":
+          m.pressDiskMagic();
+          break;
+        case "diskCreate":
+          m.createDisk(c.drive);
+          break;
         case "diskMount":
           m.mountDisk(c.bytes, c.id, c.name, c.autoRun, c.dirty, c.drive);
           break;

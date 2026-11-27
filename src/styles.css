@@ -457,6 +457,12 @@ h1 {
   flex-wrap: wrap;
   gap: 10px;
 }
+.rom-patch-action:has(> button:disabled) {
+  cursor: not-allowed;
+}
+.rom-patch-action > button:disabled {
+  pointer-events: none;
+}
 
 .file-picker {
   display: inline-flex;
@@ -865,6 +871,9 @@ h1 {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   grid-template-areas: "a b";
   gap: 1rem;
+}
+.disk-actions {
+  margin: 0.75rem 0;
 }
 .disk-drive {
   min-width: 0;

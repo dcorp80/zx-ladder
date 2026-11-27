@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.9.0 — 2026-11-27
+
+### Added
+
+- **Magic** triggers the Beta Disk NMI handler in a supplied TR-DOS ROM. It
+  creates a blank disk in drive A when empty and keeps any mounted image.
+- **New** in drive A or B creates a formatted, writable 640 KiB TRD. Use
+  **Download TRD** to save it, including files written by Magic.
+- **Patch ROM** installs `IN A,(1Fh)` and `RET` at `3C30h–3C32h` in the
+  browser's saved TR-DOS ROM. The button detects an already patched image.
+
+### Improved
+
+- Move flash tape LOAD/VERIFY, Caps Lock polling and ROM-less DOS calls into
+  a dedicated Service device with its own ROM in slot 3. Beta Disk owns native
+  DOS paging in slot 2. ROM-less DOS returns without borrowing screen RAM.
+
+### Fixed
+
+- Finish unread Beta Disk sector transfers with Lost Data and INTRQ. This
+  lets KACHIRI's loader continue when it waits for completion without reading
+  the remaining bytes.
+- Read omitted trailing sectors as zero and extend shortened TRD images when
+  ROM-less DOS writes to them.
+
 ## 0.8.0 — 2026-11-23
 
 ### Added

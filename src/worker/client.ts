@@ -469,6 +469,12 @@ export class WorkerMachine implements MachineLike {
   async setDosRom(bytes: Uint8Array | null): Promise<void> {
     await this.request({ type: "dosRom", bytes });
   }
+  async pressDiskMagic(): Promise<void> {
+    await this.request({ type: "diskMagic" });
+  }
+  async createDisk(drive: DiskDrive): Promise<void> {
+    await this.request({ type: "diskCreate", drive });
+  }
   async mountDisk(
     bytes: Uint8Array,
     id: string,

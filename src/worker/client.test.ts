@@ -361,6 +361,46 @@ it("forwards 48K boot mode and defers mode changes until reset", async () => {
     machine.dispose();
   }
 });
+it("creates disks and queues Magic without advancing the paused worker", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const rom = new Uint8Array(16384);
+  rom.set([0x31, 0, 0xff, 0x76]);
+  rom.set([0x3e, 13, 0x32, 0, 0x80, 0x76], 0x66);
+  const dos = new Uint8Array(16384);
+  dos.set([0x3e, 42, 0x32, 0, 0x80, 0x76], 0x66);
+  const machine = new WorkerMachine({ rom });
+  try {
+    await machine.createDisk(1);
+    expect(machine.diskStates?.[1].name).toBe("blank-b.trd");
+    await machine.pressDiskMagic();
+    expect(machine.diskState?.id).toBe("");
+    await machine.stepPixels(200);
+    expect((await machine.inspectMemory(0x8000, 1))[0]).toBe(255);
+
+    await machine.setDosRom(dos);
+    await machine.pressDiskMagic();
+    expect(machine.diskStates?.map((d) => d.name)).toEqual([
+      "blank-a.trd",
+      "blank-b.trd",
+    ]);
+    expect(machine.diskState?.dosEnabled).toBe(false);
+    expect((await machine.inspectMemory(0x8000, 1))[0]).toBe(255);
+
+    await machine.stepPixels(200);
+    expect(machine.diskState?.dosEnabled).toBe(true);
+    expect((await machine.inspectMemory(0x8000, 1))[0]).toBe(42);
+
+    const existing = diskFixture();
+    await machine.mountDisk(existing, "original", "original.trd", false, true);
+    await machine.pressDiskMagic();
+    expect(machine.diskState?.id).toBe("original");
+    expect(machine.diskState?.dirty).toBe(true);
+    expect((await machine.exportDisk(false))[0]).toBe(existing[0]);
+  } finally {
+    machine.dispose();
+  }
+});
+
 it("keeps ROM-required stops recoverable and supports disk export/eject through the worker", async () => {
   vi.stubGlobal("Worker", LoopbackWorker);
   const rom = new Uint8Array(16384);
