@@ -1036,3 +1036,18 @@ h1 {
 .cursor-modes label:has(input:checked) {
   background: var(--accent-soft, #658ac533);
 }
+
+.snapshot-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin: 0.75rem 0;
+}
+.snapshot-fields dt {
+  font-size: 0.8em;
+}
+.snapshot-fields dd {
+  margin: 0;
+  font-family: monospace;
+  overflow-wrap: anywhere;
+}

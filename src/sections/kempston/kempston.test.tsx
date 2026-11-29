@@ -33,6 +33,7 @@ it("places mounted media before Files and Settings last, restores Cursor and per
       "Sound",
       "Tape",
       "TR-DOS",
+      "Snapshot",
       "Files",
       "Kempston",
       "Settings",

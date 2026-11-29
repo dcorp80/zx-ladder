@@ -121,6 +121,9 @@ export class BetaDisk implements Device {
   }
   romRequired = false;
   private magic = MagicState.Idle;
+  get magicPending() {
+    return this.magic !== MagicState.Idle;
+  }
   get waitingForMagicFetch(): boolean {
     return this.magic === MagicState.AwaitingGuestFetch;
   }

@@ -1,4 +1,5 @@
 import { parseScl } from "./scl";
+import { parseSnapshot, snapshotFile } from "./snapshot";
 import { parseTape } from "./tape";
 import { trdGeometry } from "./trd";
 import { extractZip } from "./zip";
@@ -31,7 +32,7 @@ export async function prepareImport(
   let total = 0;
   for (const file of files) {
     try {
-      if (!/\.(tap|tzx|trd|scl|zip)$/i.test(file.name)) {
+      if (!/\.(tap|tzx|trd|scl|sna|z80|szx|zip)$/i.test(file.name)) {
         result.messages.push(`${file.name}: unsupported file type`);
         continue;
       }
@@ -42,7 +43,7 @@ export async function prepareImport(
         ? await extractZip(bytes)
         : [{ name: file.name, bytes }];
       if (!members.length)
-        result.messages.push(`${file.name}: no TAP, TZX, TRD or SCL files`);
+        result.messages.push(`${file.name}: no supported media files`);
       for (const member of members) {
         try {
           total += member.bytes.length;
@@ -53,7 +54,11 @@ export async function prepareImport(
           const disk = scl || /\.trd$/i.test(member.name);
           const sclWarning = scl ? parseScl(member.bytes).warning : "";
           if (disk && !scl) trdGeometry(member.bytes);
-          const blocks = disk ? [] : parseTape(member.bytes, member.name, true);
+          const image = snapshotFile(member.name)
+            ? await parseSnapshot(member.bytes, member.name)
+            : undefined;
+          const blocks =
+            disk || image ? [] : parseTape(member.bytes, member.name, true);
           const group = /\.zip$/i.test(file.name) ? file.name : null;
           const id = fileId(group, member.name);
           if (ids.has(id))
@@ -69,6 +74,7 @@ export async function prepareImport(
             size: member.bytes.length,
             updatedAt: Date.now(),
             warning:
+              image?.unsupported ||
               sclWarning ||
               (blocks.some((b) => !b.checksumValid)
                 ? "Contains a block with an invalid checksum"

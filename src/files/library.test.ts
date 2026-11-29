@@ -226,3 +226,36 @@ it.each([false, true])(
     expect(batch.files[1].warning).toBe("");
   },
 );
+
+it("imports a zipped 48K SNA, autoruns it and keeps the original after Take", async () => {
+  const backend = new MemoryBackend();
+  const store = await createAppStore({ backend });
+  await store.importRom(file("test.rom", new Uint8Array(16384)));
+  try {
+    const b = new Uint8Array(49179);
+    b[24] = 0x80;
+    b[25] = 1;
+    b[26] = 6;
+    b[27 + 0x4000] = 0;
+    b[27 + 0x4001] = 0x90;
+    b[27 + 0x5000] = 0x76;
+    const name = "game.SNA";
+    await store.importFiles([
+      file("game.zip", zip([{ name, bytes: b }], true)),
+    ]);
+    expect(store.error()).toBeNull();
+    expect(store.isRunning()).toBe(true);
+    expect(store.snapshot()?.image.words.slice(10)).toEqual([0x8002, 0x9000]);
+    expect(store.snapshot()?.source).toBe("file");
+    store.pause();
+    await store.takeSnapshot();
+    expect(store.isRunning()).toBe(false);
+    expect(store.snapshot()?.source).toBe("capture");
+    expect((await backend.getFile(fileId("game.zip", name)))?.bytes).toEqual(b);
+    await store.runSnapshot();
+    expect(store.isRunning()).toBe(true);
+    expect(store.error()).toBeNull();
+  } finally {
+    store.dispose();
+  }
+});

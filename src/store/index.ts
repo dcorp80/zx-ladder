@@ -26,6 +26,12 @@ import {
   prepareImport,
 } from "../files/library";
 import { sclToTrd } from "../files/scl";
+import {
+  encodeSzx,
+  parseSnapshot,
+  type Snapshot,
+  snapshotFile,
+} from "../files/snapshot";
 import type { TapeState } from "../files/tape";
 import { trdBoot } from "../files/trd";
 import { KempstonController } from "../input/kempstonInput";
@@ -65,6 +71,8 @@ export interface MachineLike {
   readonly diskState?: DiskState;
   readonly diskStates?: readonly [DiskState, DiskState];
   setDosRom?(bytes: Uint8Array | null): void | Promise<void>;
+  takeSnapshot?(): Snapshot | Promise<Snapshot>;
+  runSnapshot?(image: Snapshot): void | Promise<void>;
   pressDiskMagic?(): void | Promise<void>;
   createDisk?(drive: DiskDrive): void | Promise<void>;
   mountDisk?(
@@ -177,6 +185,12 @@ export interface CreateStoreDeps {
   ) => HostLoopLike;
 }
 
+interface MountedSnapshot {
+  image: Snapshot;
+  name: string;
+  source: "capture" | "file";
+}
+
 export interface Store {
   readonly kempston: KempstonController;
   readonly mouseAccessed: Accessor<boolean>;
@@ -235,7 +249,11 @@ export interface Store {
   confirmImport(replaceIds: readonly string[]): Promise<void>;
   cancelImport(): void;
   deleteFile(id: string): Promise<void>;
-  loadFile(id: string): Promise<void>;
+  readonly snapshot: Accessor<MountedSnapshot | null>;
+  takeSnapshot(): Promise<void>;
+  runSnapshot(): Promise<void>;
+  downloadSnapshot(): void;
+  loadFile(id: string, legacySzx?: boolean): Promise<void>;
   readonly machine: Accessor<MachineLike | null>;
   readonly rom: Accessor<RomRecord | null>;
   readonly status: Accessor<RuntimeStatus>;
@@ -353,23 +371,29 @@ export async function createAppStore(
     let resolveDiskChange:
       | ((choice: "download" | "discard" | "cancel") => void)
       | undefined;
+    const [snapshot, setSnapshot] = createSignal<MountedSnapshot | null>(null);
+    const downloadFile = (bytes: Uint8Array, name: string) => {
+      const url = URL.createObjectURL(
+        new Blob([new Uint8Array(bytes)], { type: "application/octet-stream" }),
+      );
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
     const downloadDisk = async (drive: DiskDrive = 0) => {
       const active = machine();
       const state = driveState(active, drive);
       if (!active?.exportDisk || !state?.id) return;
       const bytes = await active.exportDisk(true, drive);
-      const blob = new Blob([new Uint8Array(bytes)], {
-        type: "application/octet-stream",
-      });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = (state.name.split("/").pop() ?? "disk.trd").replace(
-        /\.(trd|scl)$/i,
-        "-modified.trd",
+      downloadFile(
+        bytes,
+        (state.name.split("/").pop() ?? "disk.trd").replace(
+          /\.(trd|scl)$/i,
+          "-modified.trd",
+        ),
       );
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
       refresh();
     };
     let resumeDiskAction = false;
@@ -1194,14 +1218,61 @@ export async function createAppStore(
           setFilesBusy(false);
         }
       },
-      async loadFile(id) {
+      snapshot,
+      async takeSnapshot() {
+        const active = machine();
+        if (!active?.takeSnapshot || filesBusy()) return;
+        setFilesBusy(true);
+        try {
+          const image = await active.takeSnapshot();
+          if (machine() !== active) return;
+          setSnapshot({
+            source: "capture",
+            image,
+            name:
+              "zx-ladder-" +
+              new Date().toISOString().replace(/[:.]/g, "-") +
+              ".szx",
+          });
+          setError(null);
+          refresh();
+        } catch (e) {
+          setError(messageForError(e, "Snapshot capture failed."));
+        } finally {
+          setFilesBusy(false);
+        }
+      },
+      async runSnapshot() {
+        const active = machine(),
+          current = snapshot();
+        if (filesBusy() || !current || !active?.runSnapshot) return;
+        setFilesBusy(true);
+        try {
+          await active.runSnapshot(current.image);
+          if (machine() !== active) return;
+          audio.reset();
+          setError(null);
+          store.run();
+          presentRunningMedia();
+        } catch (e) {
+          setError(messageForError(e, "Snapshot restore failed."));
+        } finally {
+          setFilesBusy(false);
+        }
+      },
+      downloadSnapshot() {
+        const current = snapshot();
+        if (current?.source === "capture")
+          downloadFile(encodeSzx(current.image), current.name);
+      },
+      async loadFile(id, legacySzx = false) {
         if (filesBusy()) return;
         setFilesBusy(true);
         try {
           const active = machine();
-          if (!active?.loadTape)
-            throw new Error(
-              "Choose a supported 48K or 128K ROM before loading a tape.",
+          if (!active)
+            throw Error(
+              "Choose a supported 48K or 128K ROM before loading a file.",
             );
           const file = await backend.getFile(id);
           if (!file)
@@ -1209,7 +1280,16 @@ export async function createAppStore(
           if (active !== machine())
             throw new Error("Machine changed; please load again.");
           audio.reset();
-          if (/\.(trd|scl)$/i.test(file.name)) {
+          if (snapshotFile(file.name)) {
+            const image = await parseSnapshot(file.bytes, file.name, legacySzx);
+            if (image.unsupported) throw Error(image.unsupported);
+            if (!active.runSnapshot)
+              throw Error("Snapshot restore unavailable.");
+            if (machine() !== active) return;
+            await active.runSnapshot(image);
+            if (machine() !== active) return;
+            setSnapshot({ image, name: file.name, source: "file" });
+          } else if (/\.(trd|scl)$/i.test(file.name)) {
             if (!active.mountDisk)
               throw new Error("Disk loading is unavailable.");
             const bytes = /\.scl$/i.test(file.name)
@@ -1219,7 +1299,10 @@ export async function createAppStore(
             await active.mountDisk(bytes, file.id, file.name);
             refresh();
             if (!trdBoot(active.diskState?.catalog ?? [])) return;
-          } else await active.loadTape(file.bytes, file.name);
+          } else {
+            if (!active.loadTape) throw Error("Tape loading is unavailable.");
+            await active.loadTape(file.bytes, file.name);
+          }
           if (active !== machine()) return;
           setError(null);
           store.run();

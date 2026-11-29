@@ -243,7 +243,11 @@ export class WorkerEngine {
     try {
       this.execute(message);
     } catch (cause) {
-      if (this.machine?.disk.romRequired) {
+      if (
+        this.machine?.disk.romRequired &&
+        message.command.type !== "snapshotTake" &&
+        message.command.type !== "snapshotRun"
+      ) {
         this.running = false;
         this.loop?.pause();
         this.update(true);
@@ -406,6 +410,15 @@ export class WorkerEngine {
         }
         case "dosRom":
           m.setDosRom(c.bytes);
+          break;
+        case "snapshotTake": {
+          const image = m.takeSnapshot();
+          this.send({ type: "reply", id, state: this.state(), image });
+          return;
+        }
+        case "snapshotRun":
+          m.runSnapshot(c.image);
+          this.dirty = true;
           break;
         case "diskMagic":
           m.pressDiskMagic();

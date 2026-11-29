@@ -3,6 +3,7 @@ import { kempstonSection } from "./kempston";
 import { keyboardSection } from "./keyboard";
 import { machineSection } from "./machine";
 import { settingsSection } from "./settings";
+import { snapshotSection } from "./snapshot";
 import { soundSection } from "./sound";
 import { tapeSection } from "./tape";
 import { trdosSection } from "./trdos";
@@ -16,6 +17,7 @@ export const DEFAULT_SECTION_ORDER: SectionModule[] = [
   soundSection,
   tapeSection,
   trdosSection,
+  snapshotSection,
   filesSection,
   kempstonSection,
   settingsSection,

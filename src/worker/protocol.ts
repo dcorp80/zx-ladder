@@ -4,6 +4,7 @@ import type { KempstonInput } from "../devices/kempston";
 import type { SpectrumKey } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
 import type { BorderSampleOffset, VideoPreset } from "../devices/videoPresets";
+import type { Snapshot } from "../files/snapshot";
 import type { TapeState } from "../files/tape";
 
 export type KeyboardCommand =
@@ -53,6 +54,8 @@ export type Command =
   | { type: "tapeRun"; index: number }
   | { type: "tapeEject" }
   | { type: "dosRom"; bytes: Uint8Array | null }
+  | { type: "snapshotTake" }
+  | { type: "snapshotRun"; image: Snapshot }
   | { type: "diskMagic" }
   | { type: "diskCreate"; drive: DiskDrive }
   | {
@@ -123,6 +126,7 @@ export type FromWorker =
       id: number;
       state?: MachineState;
       memory?: Uint8Array;
+      image?: Snapshot;
       error?: string;
     }
   | { type: "error"; error: string };

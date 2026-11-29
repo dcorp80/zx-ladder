@@ -1,4 +1,4 @@
-import { Z80Cpu } from "@dcorp80/z80cpu";
+import { StepId, Z80Cpu } from "@dcorp80/z80cpu";
 import { AySynth } from "../audio/aySynth";
 import {
   SoundMixer,
@@ -15,6 +15,11 @@ import { Mcu } from "../devices/mcu";
 import { BankedMemory } from "../devices/memory";
 import { PortFeInputDevice } from "../devices/portFeInput";
 import { ServiceDevice } from "../devices/service";
+import {
+  type CpuMemoryBus,
+  InterruptModeLatch,
+  SnapshotTransaction,
+} from "../devices/snapshot";
 import { type RasterVideo, TimedVideo } from "../devices/video";
 import {
   type BorderSampleOffset,
@@ -24,6 +29,7 @@ import {
   type VideoPreset,
   validateVideoPreset,
 } from "../devices/videoPresets";
+import type { Snapshot } from "../files/snapshot";
 import { Spectrum48CapsLock } from "../rom/spectrum48CapsLock";
 import { TapeDeck } from "../rom/tapeDeck";
 import { TrdosService } from "../rom/trdos";
@@ -225,6 +231,13 @@ export class Machine implements ClockContext {
     return this.disk.states;
   }
   readonly tapes: TapeDeck;
+  readonly interruptMode = new InterruptModeLatch();
+  takeSnapshot() {
+    return new SnapshotTransaction(this).execute();
+  }
+  runSnapshot(image: Snapshot) {
+    new SnapshotTransaction(this, image).execute();
+  }
   readonly service: ServiceDevice;
   get tape() {
     return this.tapes.user;
@@ -484,6 +497,7 @@ export class Machine implements ClockContext {
   }
   private applyReset(pressed: boolean, rewindUserTape: boolean): void {
     if (pressed && !this.resetHeld) {
+      this.interruptMode.reset();
       this.resetHalfCycles = 6;
       this.mcu.reset(this.mode48k ? 0x30 : 0);
       this.rtc.reset();
@@ -583,14 +597,18 @@ export class Machine implements ClockContext {
   }
 
   /** One resumable loop; each iteration is exactly one 7 MHz raster slot. */
-  advancePixels(count: number): number {
+  advancePixels(
+    count: number,
+    memoryBus: CpuMemoryBus = this.bus,
+    maskInterrupt = false,
+  ): number {
     if (!Number.isSafeInteger(count) || count < 0)
       throw new RangeError("Pixel count must be a nonnegative safe integer");
     const framesBefore = this.frameCount;
     // Configuration is stable for this synchronous execution chunk. Device
     // hooks still observe live counters, frame position and CPU pin values.
     const video = this.video;
-    const bus = this.bus;
+    const bus = memoryBus;
     const service = this.service;
     const videoMemory = this.videoMemory;
     const counters = this.counters;
@@ -613,7 +631,7 @@ export class Machine implements ClockContext {
         counters[Counter.v] = vPositions[symbolIndex];
         if (position === interruptPosition) this.interruptRemaining = width;
         const b = this.cpu.bus;
-        b.nINT = this.interruptRemaining > 0 ? 0 : 1;
+        b.nINT = this.interruptRemaining > 0 && !maskInterrupt ? 0 : 1;
         if (symbolClock) {
           if (symbolClockRemaining === 0) {
             if (position === flashPosition) counters[Counter.flash]++;
@@ -635,7 +653,10 @@ export class Machine implements ClockContext {
           this.previousMreq === 1 && b.nMREQ === 0 && b.nRFSH === 1;
         if (request && b.addr !== undefined) {
           if (b.nRD === 0) {
-            b.data = bus.readCpuMemory(b.addr, b.nM1 === 0, this.cpu);
+            const opcode = b.nM1 === 0;
+            b.data = bus.readCpuMemory(b.addr, opcode, this.cpu);
+            if (opcode && b.nHALT !== 0 && this.cpu.nextStep === StepId.M1_T2_0)
+              this.interruptMode.observe(b.data);
           } else if (b.nRD === 1 && b.data !== undefined) {
             bus.writeMemory(b.addr, b.data);
           }

@@ -1,6 +1,6 @@
 {
   "name": "zx-ladder",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Hardware-like ZX Spectrum emulator",
   "keywords": [
     "zx-spectrum",

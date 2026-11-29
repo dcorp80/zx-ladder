@@ -66,7 +66,22 @@ it("uses standard 128K decoding without claiming AY ports", () => {
   bus.writeIo(0xfd, 0x25);
   bus.writeIo(0x7ffd, 0);
   expect(mcu.latch).toBe(0x25);
-  expect(bus.readIo(0x7ffd)).toBe(255);
+  expect(bus.readIo(0x7ffd)).toBe(0x25);
+  expect(bus.readIo(0x1ffd)).toBe(255);
+});
+it("round-trips SystemTest's 7FFD probe bytes without paging extra banks", () => {
+  const { bus, memory } = fixture();
+  for (const value of [
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x50, 0x90, 0xd0,
+    0x10,
+  ]) {
+    bus.writeIo(0x7ffd, value);
+    expect(bus.readIo(0x7ffd)).toBe(value);
+    expect(memory.mapping.ramPage).toBe(value & 7);
+  }
+  bus.writeIo(0x7ffd, 0xe5);
+  bus.writeIo(0x7ffd, 0);
+  expect(bus.readIo(0x7ffd)).toBe(0xe5);
 });
 it("preserves CPU interception while video reads the independently selected physical screen", () => {
   const { memory, mcu } = fixture();

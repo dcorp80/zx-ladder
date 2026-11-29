@@ -637,3 +637,20 @@ it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
     }
   },
 );
+
+it("takes and reruns a snapshot through the worker without consuming its RAM pages", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const machine = new WorkerMachine({ rom: new Uint8Array(32768) });
+  try {
+    const s = await machine.takeSnapshot();
+    expect(s.pages.filter(Boolean)).toHaveLength(8);
+    const bank = s.pages[2];
+    if (!bank) throw Error("Missing bank 2");
+    bank[42] = 123;
+    await machine.runSnapshot(s);
+    await machine.runSnapshot(s);
+    expect((await machine.inspectMemory(0x802a, 1))[0]).toBe(123);
+  } finally {
+    machine.dispose();
+  }
+});

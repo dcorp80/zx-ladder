@@ -20,6 +20,7 @@ import {
   PENTAGON_VIDEO_PRESET,
   type VideoPreset,
 } from "../devices/videoPresets";
+import type { Snapshot } from "../files/snapshot";
 import type { TapeState } from "../files/tape";
 import { rasterTiming } from "../machine/config";
 import { createCounters } from "../machine/counters";
@@ -468,6 +469,15 @@ export class WorkerMachine implements MachineLike {
   }
   async setDosRom(bytes: Uint8Array | null): Promise<void> {
     await this.request({ type: "dosRom", bytes });
+  }
+  async takeSnapshot() {
+    const reply = await this.request({ type: "snapshotTake" });
+    if (!reply.image) throw Error("Snapshot capture failed.");
+    return reply.image;
+  }
+  async runSnapshot(image: Snapshot) {
+    this.epoch++;
+    await this.request({ type: "snapshotRun", image });
   }
   async pressDiskMagic(): Promise<void> {
     await this.request({ type: "diskMagic" });

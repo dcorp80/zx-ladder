@@ -21,6 +21,12 @@ export class ServiceDevice implements Device {
   readonly id = "service";
   private readonly rom = new ServiceRom();
   private readonly keyboardInstruction: boolean[];
+  get snapshotRom() {
+    return this.rom.page;
+  }
+  get routineActive() {
+    return this.end >= 0;
+  }
   private end = -1;
   private resumeAt = -1;
   private dosReturnEnd = -1;

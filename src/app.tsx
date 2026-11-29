@@ -8,6 +8,7 @@ import { KempstonSection } from "./sections/kempston";
 import { KeyboardSection } from "./sections/keyboard";
 import { MachineSection } from "./sections/machine";
 import { SettingsSection } from "./sections/settings";
+import { SnapshotSection } from "./sections/snapshot";
 import { SoundSection } from "./sections/sound";
 import { TapeSection } from "./sections/tape";
 import { TrdosSection } from "./sections/trdos";
@@ -76,7 +77,7 @@ export const App: Component = () => {
   return (
     <main class="app">
       <div class="file-drop-overlay" aria-hidden="true">
-        Drop TAP, TZX, TRD, SCL or ZIP files to add to Files
+        Drop tape, disk, snapshot or ZIP files to add to Files
       </div>
       <AppShell />
       <Show when={store.error()}>
@@ -100,6 +101,7 @@ export const App: Component = () => {
         <SoundSection />
         <TapeSection />
         <TrdosSection />
+        <SnapshotSection />
         <FilesSection />
         <KempstonSection />
         <SettingsSection />

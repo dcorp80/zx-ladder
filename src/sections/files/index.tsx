@@ -1,4 +1,5 @@
 import { createSignal, For, Show } from "solid-js";
+import { snapshotFile } from "../../files/snapshot";
 import { useStore } from "../../store";
 import { SectionFrame } from "../frame";
 export function FilesSection() {
@@ -13,7 +14,7 @@ export function FilesSection() {
   return (
     <SectionFrame
       title="Files"
-      subtitle="TAP / TZX / TRD / SCL library"
+      subtitle="Tape, disk and snapshot library"
       actions={
         <>
           <input
@@ -21,7 +22,7 @@ export function FilesSection() {
             hidden
             type="file"
             multiple
-            accept=".tap,.tzx,.trd,.scl,.zip"
+            accept=".tap,.tzx,.trd,.scl,.sna,.z80,.szx,.zip"
             aria-label="Add TAP, TZX, TRD, SCL or ZIP files"
             onChange={(e) => {
               void store.importFiles(Array.from(e.currentTarget.files ?? []));
@@ -97,8 +98,8 @@ export function FilesSection() {
         when={store.files().length}
         fallback={
           <p>
-            Add or drop TAP, TZX, TRD, SCL and ZIP files anywhere in the
-            emulator.
+            Add or drop TAP, TZX, TRD, SCL, SNA, Z80, SZX and ZIP files anywhere
+            in the emulator.
           </p>
         }
       >
@@ -155,8 +156,19 @@ export function FilesSection() {
                         disabled={store.filesBusy() || !store.machine()}
                         onClick={() => void store.loadFile(file.id)}
                       >
-                        Load
+                        {snapshotFile(file.name) ? "Run" : "Load"}
                       </button>
+                      <Show when={/\.szx$/i.test(file.name)}>
+                        <button
+                          type="button"
+                          class="btn"
+                          title="Use the ZX-M8XXX HALT and port layout"
+                          disabled={store.filesBusy() || !store.machine()}
+                          onClick={() => void store.loadFile(file.id, true)}
+                        >
+                          Run as M8XXX
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class="btn"

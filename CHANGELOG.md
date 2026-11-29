@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.0 — 2026-11-29
+
+### Added
+
+- **Take snapshot** captures the current program through NMI and the Service
+  ROM. A running machine keeps running and a paused machine returns to pause.
+  Capture is available when TR-DOS is inactive. **Download** saves the capture as SZX.
+- Import supported 48K and 128K SNA, Z80 v1–v3 and SZX snapshots through
+  **Files**, including snapshots inside ZIP archives. A single imported snapshot
+  runs automatically. **Run as M8XXX** handles the ZX-M8XXX SZX layout.
+- The **Snapshot** panel displays registers, interrupt state, RAM banks and
+  device fields supplied by the format. **Run** restores the mounted snapshot.
+- Guest programs can read all eight bits of the paging latch at port `7FFD`. The emulator tracks
+  all eight Z80 interrupt-mode opcodes for snapshot capture.
+
 ## 0.9.0 — 2026-11-27
 
 ### Added

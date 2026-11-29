@@ -50,7 +50,7 @@ export async function extractZip(
       bytes.subarray(p + 46, p + 46 + nameLength),
     );
     p = next;
-    if (!/\.(tap|tzx|trd|scl)$/i.test(name)) continue;
+    if (!/\.(tap|tzx|trd|scl|sna|z80|szx)$/i.test(name)) continue;
     if (names.has(name)) throw new Error(`Duplicate ZIP member: ${name}`);
     names.add(name);
     if (flags & 1) throw new Error(`Encrypted ZIP member: ${name}`);

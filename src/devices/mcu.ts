@@ -12,6 +12,13 @@ export class Mcu implements Device {
   ) {
     this.io = [
       {
+        lowMask: 255,
+        lowValue: 0xfd,
+        highMask: 255,
+        highValue: 0x7f,
+        read: () => this.latch,
+      },
+      {
         // Standard 128K/Pentagon paging decodes only A15 and A1.
         lowMask: 2,
         lowValue: 0,
@@ -23,15 +30,16 @@ export class Mcu implements Device {
   }
   write(value: number): void {
     if (this.latch & 0x20) return;
-    const next = value & 0x3f;
+    const next = value & 0xff;
     if (next === this.latch) return;
-    const changedRom = (next ^ this.latch) & 0x10;
+    const previous = this.latch;
     this.latch = next;
-    this.storage.map(next);
-    if (changedRom) this.romChanged();
+    // D6 and D7 can be read back but do not select memory on a 128K machine.
+    if ((next ^ previous) & 0x1f) this.storage.map(next);
+    if ((next ^ previous) & 0x10) this.romChanged();
   }
   reset(value = 0): void {
-    this.latch = value & 0x3f;
+    this.latch = value & 0xff;
     this.storage.map(this.latch);
   }
 }

@@ -5,14 +5,11 @@ Hardware-like ZX Spectrum emulator built with Solid and the half-cycle
 
 **[Run ZX Ladder in your browser](https://dcorp80.github.io/zx-ladder/)**
 
-Version **0.9.0** adds the Beta Disk **Magic** button, blank disk creation in
-both drives, and an optional patch for an imported TR-DOS ROM. Hover over the
-version in the app header to see the build commit. [Changelog](CHANGELOG.md).
+Version **0.10.0** adds snapshots. Open an SNA, Z80 or SZX file in **Files**
+to resume a program, or use **Take snapshot** to capture the current machine
+and **Download** to save it as SZX. [Snapshot support](#snapshots).
 
-Press **New** in drive A or B to create a disk. With a TR-DOS ROM installed,
-**Magic** runs the firmware's NMI handler and supplies a blank disk if A is
-empty. Use **Download TRD** to keep the resulting image.
-[Disk support and compatibility](#tr-dos-disks).
+Hover over the version in the app header to see the build commit. [Changelog](CHANGELOG.md).
 
 Use Node.js 24. Run `npm ci`, then `npm run dev` and open the local URL printed by Vite.
 On first visit, the bundled **128K ROM pair** is loaded and saved in IndexedDB.
@@ -53,7 +50,10 @@ paging locked until reset. Unchecked (the default), reset selects ROM 0 and
 unlocks paging. ROM0 and ROM1 remain installed in either mode.
 The Machine subtitle follows the active mode; changing the checkbox takes
 effect there after Reset or Cold boot.
-Paging always uses standard 128K decoding (A15=0 and A1=0). Bits 0–2 select
+Guest programs can read the last accepted paging byte at port `7FFD`, including
+bits 6–7. SystemTest V4.30R also requires the TR-DOS ROM it probes to contain
+`IN A,(C)` and `RET` at `3FF3h` (`ED 78 C9`).
+Paging writes use standard 128K decoding (A15=0 and A1=0). Bits 0–2 select
 top RAM, bit 3 selects screen RAM 5/7, bit 4 selects ROM, and bit 5 locks
 further paging until reset. Warm reset preserves RAM; cold boot clears RAM.
 Video fetches physical screen RAM independently of CPU mappings and CPU address
@@ -294,7 +294,7 @@ support, and never captures automatically.
 
 ## Files and flash loading
 
-The Files section stores TAP, TZX, TRD and SCL files in IndexedDB. Add accepts multiple TAP/TZX/TRD/SCL/ZIP
+The Files section stores tapes, disks and snapshots in IndexedDB. Add accepts multiple TAP/TZX/TRD/SCL/SNA/Z80/SZX/ZIP
 files; files can also be dropped anywhere in the emulator window. ZIPs retain
 only TAP/TZX/TRD/SCL members, grouped by archive name with full member paths. Replacements
 require confirmation. Archive reimports merge members; deleting a stored file
@@ -349,8 +349,7 @@ failure on mismatch. Block length/flag/checksum failures return carry clear.
 
 The library is restored after browser restart; tapes are not automatically
 mounted or loaded. The ROM remains independently persistent. Unsupported ROMs
-are rejected before reset. Custom tape routines requiring pulse playback, snapshots, and saving are
-not implemented. ZIP supports stored and deflated entries in modern browsers
+are rejected before reset. Custom tape routines requiring pulse playback and tape saving are not implemented. ZIP supports stored and deflated entries in modern browsers
 with DecompressionStream; encrypted, nested, multi-volume and ZIP64 archives
 are not supported. Import limits: 32 MiB per input, 16 MiB per ZIP member,
 64 MiB extracted media data per batch, and 2048 directory entries per ZIP.
@@ -372,6 +371,24 @@ snapshots and unknown block types are rejected before reset. Accepting turbo
 block data does not emulate a custom loader's pulses: the program must still
 call the supported ROM entry. TZX parsing follows the
 [format specification](https://worldofspectrum.net/TZXformat.html).
+
+## Snapshots
+
+**Take snapshot** captures the running or paused program through the Z80 NMI
+and Service ROM. Capture preserves the Run/Pause setting. Exit TR-DOS before
+taking a snapshot. **Run** restores the current image and starts execution.
+**Download** appears only for snapshots taken in the emulator and saves them as SZX.
+Import a downloaded capture into Files to keep it in browser storage.
+
+Files accepts 48K and supported banked 128K SNA, Z80 v1–v3 and SZX snapshots,
+including ZIP members. Single-file imports autorun. The Snapshot section shows
+registers, interrupt state, RAM banks, border and available device details.
+Snapshots resume with the current video preset and CPU speed. Frame timing,
+hidden CPU state and peripheral internals have limited interchange coverage.
+For SZX written by ZX-M8XXX, **Run as M8XXX** applies its HALT and port layout.
+A 128K image needs a paired ROM. An SNA with TR-DOS paged in needs a DOS ROM.
+Files requiring other memory models or unequal interrupt flip-flops report the
+unsupported state before restore.
 
 ## TR-DOS disks
 
