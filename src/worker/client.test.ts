@@ -274,6 +274,35 @@ it("accounts for execution in rejected frames and across preset changes exactly 
   }
 });
 
+it("keeps the active geometry while paused and accepts a new frame in one step", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const machine = new WorkerMachine({ rom: new Uint8Array(16384).fill(0x76) });
+  const old = PENTAGON_VIDEO_PRESET.pixelsPerFrame;
+  const next = LVIV_VIDEO_PRESET.pixelsPerFrame;
+  try {
+    await machine.stepPixels(old + 13);
+    const previous = machine.renderFrame().slice();
+    machine.setVideoPreset(LVIV_VIDEO_PRESET);
+    await machine.pauseExecution();
+    expect(machine.framePosition).toBe(13);
+    expect(machine.videoPreset).toBe(PENTAGON_VIDEO_PRESET);
+    expect(machine.renderFrame()).toEqual(previous);
+    await machine.stepPixels(old - 14);
+    expect(machine.framePosition).toBe(old - 1);
+    expect(machine.height).toBe(320);
+    await machine.stepPixels(1 + next);
+    await machine.inspectMemory(0, 0);
+    expect(machine.videoPreset).toBe(LVIV_VIDEO_PRESET);
+    expect(machine.framePosition).toBe(0);
+    expect(machine.frameCount).toBe(3);
+    expect(machine.hasFrame).toBe(true);
+    expect(machine.renderFrame().length).toBe(next * 4);
+    expect(machine.takeElapsedTicks()).toBe(2 * old + next);
+  } finally {
+    machine.dispose();
+  }
+});
+
 it("publishes the acknowledged stopped snapshot even when presentation snapshots are unavailable", async () => {
   vi.stubGlobal("Worker", LoopbackWorker);
   const machine = new WorkerMachine({

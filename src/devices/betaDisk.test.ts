@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { diskFixture } from "../test/trd";
 import { BetaDisk } from "./betaDisk";
 import { BankedMemory } from "./memory";
+import { NmiController } from "./nmi";
 
 it("keeps the DOS page mapped across controller reset and restores the latest Spectrum page on exit", () => {
   const spectrum = new Uint8Array(32768).fill(0x11);
@@ -183,4 +184,28 @@ it("zero-fills omitted trailing sectors and extends shortened disks on writes", 
   expect(d.image[original.length]).toBe(0);
   expect(d.dirty).toBe(true);
   expect(original.length).toBe(0x1200);
+});
+
+it("expires Magic on a vector miss and cancels a selected vector on ROM removal", () => {
+  const nmi = new NmiController();
+  const d = new BetaDisk(undefined, undefined, undefined, nmi);
+  d.setRom(new Uint8Array(16384));
+  d.pressMagic();
+  nmi.pulse(false);
+  nmi.discard();
+  nmi.latchAddress(0x65);
+  nmi.consumeVector();
+  expect(d.magicPending).toBe(false);
+  nmi.latchAddress(0x66);
+  nmi.consumeVector();
+  expect(d.dosEnabled).toBe(false);
+  d.pressMagic();
+  nmi.pulse(false);
+  nmi.discard();
+  nmi.latchAddress(0x66);
+  expect(d.dosEnabled).toBe(false);
+  d.setRom(null);
+  expect(d.magicPending).toBe(false);
+  nmi.consumeVector();
+  expect(d.dosEnabled).toBe(false);
 });

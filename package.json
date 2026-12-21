@@ -1,6 +1,6 @@
 {
   "name": "zx-ladder",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Hardware-like ZX Spectrum emulator",
   "keywords": [
     "zx-spectrum",
@@ -33,12 +33,12 @@
     "@types/node": "^26.6.6",
     "jsdom": "^29.1.1",
     "typescript": "^6.0.3",
-    "vite": "8.3.5",
+    "vite": "^8.4.5",
     "vite-plugin-solid": "2.11.15",
     "vitest": "5.1.0"
   },
   "dependencies": {
-    "@dcorp80/z80cpu": "^0.2.2",
+    "@dcorp80/z80cpu": "1.0.0",
     "solid-js": "^1.9.18"
   }
 }

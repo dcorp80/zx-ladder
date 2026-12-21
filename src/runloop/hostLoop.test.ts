@@ -462,3 +462,45 @@ it("computes frames eagerly, waits for accumulated deadlines and resumes immedia
     loop.dispose();
   }
 });
+
+it("paces the next frame using the geometry selected at wrap", () => {
+  let now = 0;
+  let length = 20;
+  const scheduler = makeScheduler();
+  const update = vi.fn();
+  const chunks: number[] = [];
+  const loop = createHostLoop(
+    {
+      get timing() {
+        return { pixelHz: 1000, pixelsPerFrame: length };
+      },
+      advancePixels(count) {
+        chunks.push(count);
+        length = 12;
+        return 1;
+      },
+    },
+    {
+      framePacing: true,
+      now: () => now,
+      schedule: scheduler.schedule,
+      cancel: scheduler.cancel,
+      onUpdate: update,
+    },
+  );
+  try {
+    loop.start();
+    update.mockClear();
+    scheduler.fireNext();
+    now = 20;
+    scheduler.fireNext();
+    expect(update).toHaveBeenCalledTimes(1);
+    scheduler.fireNext();
+    expect(chunks).toEqual([20, 12]);
+    now = 32;
+    scheduler.fireNext();
+    expect(update).toHaveBeenCalledTimes(2);
+  } finally {
+    loop.dispose();
+  }
+});

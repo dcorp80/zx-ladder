@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { TimedVideo } from "../devices/video";
 import type { VideoPreset } from "../devices/videoPresets";
+import { scriptedBus } from "../test/scriptedBus";
 import { CPU_LOAD_SAMPLE_FRAMES } from "./config";
 import { Counter } from "./counters";
 import type { ClockHook } from "./devices";
@@ -119,15 +120,15 @@ it("retains nonzero FE and AY timestamps across execution chunks", () => {
     cpu7: true,
     videoPreset: preset,
   });
-  machine.cpu.clockEdge = () => {};
+  const bus = scriptedBus(machine.cpu);
   machine.advancePixels(5);
-  Object.assign(machine.cpu.bus, { nIORQ: 1, nWR: 1, nRD: 1, nM1: 1 });
+
   let edge = 0;
   machine.cpu.clockEdge = () => {
     const current = edge++;
-    Object.assign(machine.cpu.bus, { nIORQ: 1, nWR: 1 });
+    Object.assign(bus, { nIORQ: 1, nWR: 1 });
     if (current === 0 || current === 2 || current === 5)
-      Object.assign(machine.cpu.bus, {
+      Object.assign(bus, {
         nIORQ: 0,
         nWR: 0,
         addr: current === 2 ? 0xbffd : 0xfe,
@@ -153,7 +154,8 @@ it("preserves partial-slot state when the late CPU edge throws", () => {
     cpu7: true,
     videoPreset: preset,
   });
-  Object.assign(machine.cpu.bus, {
+  const bus = scriptedBus(machine.cpu);
+  Object.assign(bus, {
     nMREQ: 1,
     nRD: 1,
     nRFSH: 1,
@@ -167,8 +169,8 @@ it("preserves partial-slot state when the late CPU edge throws", () => {
   let edge = 0;
   machine.cpu.clockEdge = () => {
     edge++;
-    if (edge === 4) machine.cpu.bus.nMREQ = 0;
-    if (edge === 5) machine.cpu.bus.nHALT = 0;
+    if (edge === 4) bus.nMREQ = 0;
+    if (edge === 5) bus.nHALT = 0;
     if (edge === 6) throw failure;
   };
   expect(() => machine.advancePixels(10)).toThrow(failure);
@@ -179,7 +181,7 @@ it("preserves partial-slot state when the late CPU edge throws", () => {
   expect(interrupts).toHaveBeenCalledExactlyOnceWith(0, true);
 
   machine.cpu.clockEdge = () => {};
-  machine.cpu.bus.nHALT = 1;
+  bus.nHALT = 1;
   machine.advancePixels(1);
   expect(writes).toHaveBeenCalledTimes(1);
   expect(interrupts).toHaveBeenCalledTimes(1);
@@ -267,7 +269,7 @@ it("matches continuous and fragmented clocks across frame and preset boundaries"
   }
   compare();
 
-  // Replacing video preserves the master clock's phase within the symbol.
+  // The old clock completes its final symbol before replacement at wrap.
   const samples = machines.map((machine) => {
     expect(machine.framePosition).toBe(3);
     machine.setVideoPreset({ ...preset, id: "replacement", vOrigin: 1 });
@@ -286,7 +288,32 @@ it("matches continuous and fragmented clocks across frame and preset boundaries"
     injected.advancePixels(count);
   }
   expect(samples).toEqual([[8], [8], [8]]);
+  for (const machine of machines) {
+    expect(machine.videoPreset.id).toBe("replacement");
+    expect(machine.framePosition).toBe(0);
+    expect(machine.counters[Counter.v]).toBe(1);
+  }
   compare();
+});
+
+it("clocks FLASH only once when the first slot of a frame is retried", () => {
+  const machine = createMachine({
+    rom: new Uint8Array(16384),
+    videoPreset: preset,
+  });
+  machine.cpu.clockEdge = () => {
+    throw new Error("failed edge");
+  };
+  machine.advancePixels(0);
+  expect(machine.counters[Counter.flash]).toBe(0);
+  expect(() => machine.advancePixels(1)).toThrow("failed edge");
+  expect(machine.counters[Counter.flash]).toBe(1);
+  expect(machine.takeElapsedTicks()).toBe(0);
+  machine.cpu.clockEdge = () => {};
+  machine.advanceFrame();
+  expect(machine.counters[Counter.flash]).toBe(1);
+  machine.advancePixels(1);
+  expect(machine.counters[Counter.flash]).toBe(2);
 });
 
 it("retains the clock countdown after retrying a partially executed slot", () => {

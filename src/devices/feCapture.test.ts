@@ -4,6 +4,7 @@ import { BeeperResampler } from "../audio/resampler";
 import { DeviceBus } from "../machine/devices";
 import { IO_EVENT_CAPACITY } from "../machine/ioCapture";
 import { createMachine } from "../machine/machine";
+import { scriptedBus } from "../test/scriptedBus";
 import { BorderDevice, type FeBatch } from "./border";
 import { LVIV_VIDEO_PRESET } from "./videoPresets";
 
@@ -126,12 +127,13 @@ it.each([
   "timestamps FE and AY at the same I/O service slot (turbo=$cpu7, edge=$writeEdge)",
   ({ cpu7, writeEdge, serviceSlot }) => {
     const m = createMachine({ rom: new Uint8Array(16384), cpu7 });
-    Object.assign(m.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
+    const bus = scriptedBus(m.cpu);
+
     let edge = 0;
     m.cpu.clockEdge = () => {
       if (edge++ === writeEdge)
         // This even AY data alias also writes FE.
-        Object.assign(m.cpu.bus, {
+        Object.assign(bus, {
           nWR: 0,
           nIORQ: 0,
           addr: 0x8000,

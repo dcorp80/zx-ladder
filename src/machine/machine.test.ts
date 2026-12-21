@@ -1,16 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { BorderDevice } from "../devices/border";
 import { BankedMemory } from "../devices/memory";
-import {
-  attributeAddress,
-  captureAttribute,
-  pixelAddress,
-  TimedVideo,
-} from "../devices/video";
+import { captureAttribute, TimedVideo } from "../devices/video";
 import {
   LVIV_VIDEO_PRESET,
   PENTAGON_VIDEO_PRESET,
 } from "../devices/videoPresets";
+import { scriptedBus } from "../test/scriptedBus";
 import { CPU_LOAD_SAMPLE_FRAMES } from "./config";
 import { Counter } from "./counters";
 import { DeviceBus } from "./devices";
@@ -111,10 +107,10 @@ it.each([false, true])(
 
 it("services a held MREQ only once, including across a frame boundary", () => {
   const m = createMachine({ rom: rom() });
-  m.cpu.clockEdge = () => {};
+  const bus = scriptedBus(m.cpu);
   m.advancePixels(m.videoPreset.pixelsPerFrame - 1);
   const read = vi.spyOn(m.bus, "readCpuMemory");
-  Object.assign(m.cpu.bus, { nMREQ: 0, nRD: 0, nRFSH: 1, addr: 0x8000 });
+  Object.assign(bus, { nMREQ: 0, nRD: 0, nRFSH: 1, addr: 0x8000 });
   m.advancePixels(1);
   m.advancePixels(10);
   expect(read.mock.calls.filter(([a]) => a === 0x8000)).toHaveLength(1);
@@ -124,18 +120,18 @@ it("services a held MREQ only once, including across a frame boundary", () => {
 
 it("uses a 448-pixel INT pulse at the mapped V=240 edge, clearing early on acknowledge", () => {
   const m = createMachine({ rom: rom() });
-  m.cpu.clockEdge = () => {};
+  const bus = scriptedBus(m.cpu);
   const start = 314 * 448 - 8;
   m.advancePixels(start);
   expect(m.cpu.bus.nINT).toBe(1);
   m.advancePixels(1);
   expect(m.cpu.bus.nINT).toBe(0);
   expect(m.counters[Counter.flash]).toBe(1);
-  Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
+  Object.assign(bus, { nIORQ: 0, nM1: 0 });
   m.advancePixels(1);
   expect(m.cpu.bus.nINT).toBe(1);
   expect(m.cpu.bus.data).toBe(255);
-  Object.assign(m.cpu.bus, { nIORQ: 1, nM1: 1 });
+  Object.assign(bus, { nIORQ: 1, nM1: 1 });
   m.advancePixels(100);
   expect(m.cpu.bus.nINT).toBe(1);
   const full = createMachine({ rom: rom() });
@@ -168,17 +164,20 @@ it("keeps chunked raster execution identical to uninterrupted frames", () => {
 });
 
 describe("video sampling", () => {
+  // Pentagon starts at H=68, V=246, outside paper.
+  const firstPixel = 0x5ed1;
+  const firstAttribute = 0x5bd1;
   it("uses the last fetches from slots 0–7 for the next group, including outside paper", () => {
     const memory = new BankedMemory(rom());
     const bus = new DeviceBus([memory]);
     const v = new TimedVideo(PENTAGON_VIDEO_PRESET);
-    memory.write(v.pixelAddresses[0], 0x81);
-    memory.write(v.attributeAddresses[0], 0xc7);
+    memory.write(firstPixel, 0x81);
+    memory.write(firstAttribute, 0xc7);
     v.captureSymbol(0, 0);
     for (let i = 0; i < 8; i++) v.fetch(bus, 0);
     // Later memory edits do not change fetched values.
-    memory.write(v.pixelAddresses[0], 0);
-    memory.write(v.attributeAddresses[0], 0);
+    memory.write(firstPixel, 0);
+    memory.write(firstAttribute, 0);
     v.captureSymbol(1, 16);
     v.finishFrame();
     expect(v.completed.pixels[0]).toBe(0);
@@ -191,11 +190,11 @@ describe("video sampling", () => {
     const memory = new BankedMemory(rom());
     const bus = new DeviceBus([memory]);
     const v = new TimedVideo(PENTAGON_VIDEO_PRESET);
-    memory.write(v.pixelAddresses[0], 0xaa);
+    memory.write(firstPixel, 0xaa);
     v.attributeFetch = 0x47;
     v.fetch(bus, 0); // next would be attr
     v.cpuAccess();
-    memory.write(v.pixelAddresses[0], 0x55);
+    memory.write(firstPixel, 0x55);
     v.fetch(bus, 0);
     expect(v.pixelFetch).toBe(0x55);
     expect(v.attributeFetch).toBe(0x47);
@@ -206,13 +205,21 @@ describe("video sampling", () => {
     expect(v.hPositions[376]).toBe(32);
     expect(v.hPositions[440]).toBe(64);
     expect(v.vPositions[55]).toBe(247);
-    expect(pixelAddress(0, 0)).toBe(0x4000);
-    expect(pixelAddress(1, 0)).toBe(0x4100);
-    expect(pixelAddress(8, 0)).toBe(0x4020);
-    expect(pixelAddress(64, 31)).toBe(0x481f);
-    expect(attributeAddress(191, 31)).toBe(0x5aff);
-    // H=128 captures column 0 before H=132 starts paper.
-    expect(v.pixelAddresses[(74 * 448 + 120) >>> 3]).toBe(0x4000);
+    // At H=128 the fetch for column 0 precedes the displayed paper by 8 slots.
+    const bus = { readMemory: (address: number) => address };
+    for (const [line, column, pixel, attribute] of [
+      [0, 0, 0x4000, 0x5800],
+      [1, 0, 0x4100, 0x5800],
+      [8, 0, 0x4020, 0x5820],
+      [64, 31, 0x481f, 0x591f],
+      [191, 31, 0x57ff, 0x5aff],
+    ]) {
+      const symbol = (((74 + line) * 448 + 120) >>> 3) + column;
+      v.fetch(bus, symbol);
+      v.fetch(bus, symbol);
+      expect(v.pixelFetch).toBe(pixel);
+      expect(v.attributeFetch).toBe(attribute);
+    }
   });
   it("retains per-pixel border changes independently of the live latch", () => {
     const v = new TimedVideo(PENTAGON_VIDEO_PRESET);
@@ -295,7 +302,8 @@ describe("Lviv video on the same machine", () => {
     expect(video.vPositions[56]).toBe(245);
     const paper = 68 * 448 + 136;
     expect(video.vPositions[paper >>> 3]).toBe(0);
-    expect(video.pixelAddresses[(paper - 8) >>> 3]).toBe(0x4000);
+    video.fetch({ readMemory: (address) => address }, (paper - 8) >>> 3);
+    expect(video.pixelFetch).toBe(0x4000);
     expect(video.masks[paper - 1] & 1).toBe(1);
     expect(video.masks[paper] & 1).toBe(0);
     expect(video.masks[paper + 255] & 1).toBe(0);
@@ -304,6 +312,25 @@ describe("Lviv video on the same machine", () => {
     expect(video.masks[4 * 448 + 80] & 4).toBe(0);
     expect(video.masks[20 * 448 + 79] & 2).toBe(2);
     expect(video.masks[20 * 448 + 80] & 2).toBe(0);
+  });
+
+  it("keeps the active bus until wrap and uses the new one within the same call", () => {
+    const m = createMachine({ rom: rom() });
+    m.cpu.clockEdge = () => {};
+    const old = m.bus;
+    m.advancePixels(m.videoPreset.pixelsPerFrame - 5);
+    m.setVideoPreset(LVIV_VIDEO_PRESET);
+    const reads = vi.spyOn(old, "readMemory");
+    m.advancePixels(7);
+    expect(reads).toHaveBeenCalledTimes(5);
+    expect(m.bus).not.toBe(old);
+    expect(m.framePosition).toBe(2);
+    expect(m.counters[Counter.v]).toBe(LVIV_VIDEO_PRESET.vOrigin);
+    const next = vi.spyOn(m.bus, "readMemory");
+    m.advancePixels(2);
+    expect(next.mock.calls.map(([address]) => address)).toEqual([
+      0x5cc8, 0x5bc8,
+    ]);
   });
 
   it("generates early INT at 248 separately from FLASH at 240 with bit 4", () => {
@@ -350,10 +377,12 @@ describe("Lviv video on the same machine", () => {
     expect(m.memory.read(0x8000)).toBe(42);
     expect(m.border.color).toBe(5);
     expect(m.cpu7).toBe(true);
-    expect(m.timing.pixelHz).toBe(7_000_000);
+    expect(m.videoPreset).toBe(PENTAGON_VIDEO_PRESET);
     expect(m.framePosition).toBe(99);
     m.advanceFrame();
-    expect(m.counters[Counter.cpuEdges] - clocks).toBe(2 * (448 * 312 - 99));
+    expect(m.counters[Counter.cpuEdges] - clocks).toBe(2 * (448 * 320 - 99));
+    expect(m.videoPreset).toBe(LVIV_VIDEO_PRESET);
+    m.advanceFrame();
     expect(m.renderFrame().length).toBe(448 * 312 * 4);
     expect(m.cpu.bus.nHALT).toBe(0);
     m.setVideoPreset(PENTAGON_VIDEO_PRESET);
@@ -369,7 +398,7 @@ it.each([false, true])(
     const levels: boolean[] = [];
     const clock = m.cpu.clockEdge.bind(m.cpu);
     m.cpu.clockEdge = () => {
-      levels.push(m.cpu.seq.phase);
+      levels.push(!m.cpu.ctl.phase);
       clock();
     };
     m.setTurbo(!initial);
@@ -442,14 +471,14 @@ it.each([
   "acknowledges INT without reasserting on the second pixel: $preset.id",
   ({ preset, position }) => {
     const m = createMachine({ rom: rom(), videoPreset: preset });
-    m.cpu.clockEdge = () => {};
+    const bus = scriptedBus(m.cpu);
     m.advancePixels(position);
-    m.cpu.bus.nIORQ = 0;
-    m.cpu.bus.nM1 = 0;
+    bus.nIORQ = 0;
+    bus.nM1 = 0;
     m.advancePixels(1);
     expect(m.cpu.bus.nINT).toBe(1);
-    m.cpu.bus.nIORQ = 1;
-    m.cpu.bus.nM1 = 1;
+    bus.nIORQ = 1;
+    bus.nM1 = 1;
     m.advancePixels(448);
     expect(m.cpu.bus.nINT).toBe(1);
   },
@@ -462,7 +491,7 @@ it.each([
   "draws actual INT duration across raster lines for $preset.id",
   ({ preset, start }) => {
     const m = createMachine({ rom: rom(), videoPreset: preset });
-    m.cpu.clockEdge = () => {};
+    const bus = scriptedBus(m.cpu);
     m.advanceFrame();
     const capture = new Uint8Array(preset.pixelsPerFrame);
     const completed = m.video.completed;
@@ -482,9 +511,9 @@ it.each([
       ]);
     }
     m.advancePixels(start + 12);
-    Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
+    Object.assign(bus, { nIORQ: 0, nM1: 0 });
     m.advancePixels(1);
-    Object.assign(m.cpu.bus, { nIORQ: 1, nM1: 1 });
+    Object.assign(bus, { nIORQ: 1, nM1: 1 });
     m.advanceFrame();
     expect(m.video.completed.interruptCount).toBe(1);
     expect(m.video.completed.interrupts[0]).toEqual({
@@ -500,7 +529,7 @@ it.each([
     ]);
     // Reused back buffers cannot retain the longer pulse from two frames ago.
     m.advancePixels(start);
-    Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
+    Object.assign(bus, { nIORQ: 0, nM1: 0 });
     m.advanceFrame();
     expect(m.video.completed.interruptCount).toBe(0);
   },
@@ -512,7 +541,7 @@ it("clips carried INT pulses into separate intervals at both ends of a frame", (
     interruptLine: PENTAGON_VIDEO_PRESET.vOrigin,
   };
   const m = createMachine({ rom: rom(), videoPreset: preset });
-  m.cpu.clockEdge = () => {};
+  const bus = scriptedBus(m.cpu);
   const n = preset.pixelsPerFrame;
   m.advanceFrame();
   expect(m.video.completed.interruptCount).toBe(1);
@@ -521,9 +550,9 @@ it("clips carried INT pulses into separate intervals at both ends of a frame", (
     endExclusive: n,
   });
   m.advancePixels(100);
-  Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
+  Object.assign(bus, { nIORQ: 0, nM1: 0 });
   m.advancePixels(1);
-  Object.assign(m.cpu.bus, { nIORQ: 1, nM1: 1 });
+  Object.assign(bus, { nIORQ: 1, nM1: 1 });
   m.advanceFrame();
   expect(m.video.completed.interruptCount).toBe(2);
   expect(m.video.completed.interrupts.slice(0, 2)).toEqual([
@@ -539,13 +568,13 @@ it("clips carried INT pulses into separate intervals at both ends of a frame", (
 
 it("services turbo interrupt acknowledge at the next slot head", () => {
   const m = createMachine({ rom: rom(), cpu7: true });
-  m.cpu.clockEdge = () => {};
+  const bus = scriptedBus(m.cpu);
   const start = 314 * 448 - 8;
   m.advancePixels(start);
   let edge = 0;
   m.cpu.clockEdge = () => {
     // The installed core asserts ACK on a falling edge.
-    if (edge++ === 1) Object.assign(m.cpu.bus, { nIORQ: 0, nM1: 0 });
+    if (edge++ === 1) Object.assign(bus, { nIORQ: 0, nM1: 0 });
   };
   m.advancePixels(1);
   expect(m.cpu.bus.nINT).toBe(0);
@@ -564,14 +593,14 @@ it.each([false, true])(
   "integrates non-HALT slots over stable multi-frame windows (turbo=%s)",
   (cpu7) => {
     const m = createMachine({ rom: rom(), cpu7 });
-    m.cpu.clockEdge = () => {};
+    const bus = scriptedBus(m.cpu);
     const n = m.videoPreset.pixelsPerFrame;
     const windowSlots = n * CPU_LOAD_SAMPLE_FRAMES;
     expect(m.cpuLoad).toBeNull();
-    m.cpu.bus.nHALT = 0;
+    bus.nHALT = 0;
     m.advancePixels(997);
     m.advancePixels(windowSlots / 2 - 997);
-    m.cpu.bus.nHALT = 1;
+    bus.nHALT = 1;
     m.advancePixels(windowSlots / 2 - 1);
     expect(m.cpuLoad).toBeNull();
     m.advancePixels(1);
@@ -580,14 +609,14 @@ it.each([false, true])(
     expect(m.cpuLoad).toBe(50); // No per-frame flicker during the next window.
     m.advancePixels(1);
     expect(m.cpuLoad).toBe(100);
-    m.cpu.bus.nHALT = 0;
+    bus.nHALT = 0;
     m.advancePixels(windowSlots);
     expect(m.cpuLoad).toBe(0);
     m.advancePixels(n + 100);
     m.setVideoPreset(LVIV_VIDEO_PRESET);
-    expect(m.cpuLoad).toBeNull();
-    m.cpu.bus.nHALT = 1;
-    // The replacement starts mid-frame; exclude its initial partial interval.
+    expect(m.cpuLoad).toBe(0);
+    bus.nHALT = 1;
+    // The sample window resets when the new preset takes effect.
     m.advanceFrame();
     expect(m.cpuLoad).toBeNull();
     m.advancePixels(

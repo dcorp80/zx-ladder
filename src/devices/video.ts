@@ -6,20 +6,9 @@ import {
   createCaptureEvents,
   expandEvents,
 } from "./captureEvents";
-import { createRasterMasks, renderCapturedFrame } from "./frameRenderer";
+import { renderCapturedFrame } from "./frameRenderer";
+import { BLANK, BORDER, createRasterSignals, SYNC } from "./rasterSignals";
 
-export function pixelAddress(v: number, column: number): number {
-  return (
-    0x4000 |
-    ((v & 0xc0) << 5) |
-    ((v & 7) << 8) |
-    ((v & 0x38) << 2) |
-    (column & 31)
-  );
-}
-export function attributeAddress(v: number, column: number): number {
-  return 0x5800 | ((v & 0xf8) << 2) | (column & 31);
-}
 export function captureAttribute(
   attribute: number,
   flashCount: number,
@@ -65,14 +54,9 @@ export interface RasterVideo extends Device {
   captureBorderSpan(start: number, end: number, latch: number): void;
   /** Called only when sampled INT changes; frame clipping is internal. */
   captureInterrupt(position: number, active: boolean): void;
-  finishFrame(): void;
+  finishFrame(frameIndex: number): void;
   render(showBorder?: boolean): Uint8ClampedArray;
 }
-
-const inWindow = (v: number, range: readonly [number, number]) =>
-  range[0] < range[1]
-    ? v >= range[0] && v < range[1]
-    : v >= range[0] || v < range[1];
 
 export class TimedVideo implements RasterVideo {
   readonly id = "video";
@@ -80,9 +64,9 @@ export class TimedVideo implements RasterVideo {
   readonly hPositions: number[];
   readonly vPositions: number[];
   readonly advanceX: number;
-  readonly pixelAddresses: number[];
-  readonly attributeAddresses: number[];
   readonly masks: number[];
+  private readonly horizontal: Uint8Array;
+  private readonly vertical: Uint8Array;
   private technicalFields = true;
   private readSuppressionAllowed = true;
   private readonly allReadGroups: Uint8Array;
@@ -126,11 +110,9 @@ export class TimedVideo implements RasterVideo {
     return this.extended;
   }
   set extendedMode(enabled: boolean) {
+    // EFF7 can switch the wiring between two reads of the same symbol.
+    if (this.extended !== enabled) this.addressSymbol = -1;
     this.extended = enabled;
-    this.activePixels = enabled ? this.extendedPixels : this.pixelAddresses;
-    this.activeAttributes = enabled
-      ? this.extendedAttributes
-      : this.attributeAddresses;
     this.selectReadGroups();
   }
   readonly io: readonly IoClaim[] = [
@@ -144,10 +126,9 @@ export class TimedVideo implements RasterVideo {
       },
     },
   ];
-  private readonly extendedPixels: number[];
-  private readonly extendedAttributes: number[];
-  private activePixels: number[];
-  private activeAttributes: number[];
+  private addressSymbol = -1;
+  private pixelAddr = 0;
+  private attributeAddr = 0;
   pixelFetch = 0;
   attributeFetch = 0;
   nextFetchIsPixel = true;
@@ -164,19 +145,15 @@ export class TimedVideo implements RasterVideo {
     readonly preset: VideoPreset,
     options: { flashPostprocessing?: boolean } = {},
   ) {
-    const { width, height, pixelsPerFrame } = preset;
+    const { width, pixelsPerFrame } = preset;
     const symbols = pixelsPerFrame / 8;
-    this.advanceX =
-      ((preset.vAdvance - preset.hOrigin + width / 2) % (width / 2)) * 2;
-    this.hPositions = new Array<number>(width).fill(0);
-    this.vPositions = new Array<number>(symbols).fill(0);
-    this.pixelAddresses = new Array<number>(symbols).fill(0);
-    this.attributeAddresses = new Array<number>(symbols).fill(0);
-    this.extendedPixels = new Array<number>(symbols).fill(0);
-    this.extendedAttributes = new Array<number>(symbols).fill(0);
-    this.activePixels = this.pixelAddresses;
-    this.activeAttributes = this.attributeAddresses;
-    this.masks = createRasterMasks(preset);
+    const signals = createRasterSignals(preset);
+    this.advanceX = signals.advanceX;
+    this.hPositions = signals.hPositions;
+    this.vPositions = signals.vPositions;
+    this.horizontal = signals.horizontal;
+    this.vertical = signals.vertical;
+    this.masks = signals.masks;
     this.allReadGroups = new Uint8Array(symbols).fill(1);
     this.normalReadGroups = new Uint8Array(symbols);
     this.extendedReadGroups = new Uint8Array(symbols);
@@ -187,7 +164,7 @@ export class TimedVideo implements RasterVideo {
       for (let bit = 0; bit < 8; bit++) {
         const mask = this.masks[next + bit];
         if (mask === 0) this.normalReadGroups[group] = 1;
-        if ((mask & 6) === 0) this.extendedReadGroups[group] = 1;
+        if ((mask & (BLANK | SYNC)) === 0) this.extendedReadGroups[group] = 1;
       }
     }
     this.activeReadGroups = this.allReadGroups;
@@ -206,44 +183,11 @@ export class TimedVideo implements RasterVideo {
     });
     this.back = planes();
     this.front = planes();
-    for (let x = 0; x < width; x++) {
-      this.hPositions[x] =
-        preset.hReload +
-        ((Math.floor(x / 2) + preset.hOrigin - preset.hReload) % (width / 2));
-    }
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const h = this.hPositions[x];
-        const v =
-          (preset.vOrigin +
-            y +
-            (this.advanceX > 0 && x >= this.advanceX ? 1 : 0)) %
-          height;
-        const c = y * width + x;
-        if ((x & 7) === 0) {
-          const s = c >>> 3;
-          this.vPositions[s] = v;
-          const column = (h >>> 2) & 31;
-          // Initial 48K address wiring: V8 is not connected to screen RAM.
-          this.pixelAddresses[s] = pixelAddress(v, column);
-          this.attributeAddresses[s] = attributeAddress(v, column);
-          // A13 follows horizontal paper; A14 selects the vertical-border page.
-          const verticalBorder = v >= preset.vPaperEnd;
-          const high =
-            (inWindow(h, preset.hBorder) ? 0 : 0x2000) |
-            (verticalBorder ? 0x4000 : 0);
-          this.extendedPixels[s] = (this.pixelAddresses[s] & 0x1fff) | high;
-          // The attribute-select circuit gates A11 off in vertical border.
-          this.extendedAttributes[s] =
-            (this.attributeAddresses[s] & (verticalBorder ? 0x17ff : 0x1fff)) |
-            high;
-        }
-      }
-    }
     // A single phase is sufficient only when the FLASH edge follows every
     // visible symbol. Custom timing inside the display keeps resolved capture.
     let lastVisible = pixelsPerFrame - 1;
-    while (lastVisible >= 0 && this.masks[lastVisible] & 6) lastVisible--;
+    while (lastVisible >= 0 && this.masks[lastVisible] & (BLANK | SYNC))
+      lastVisible--;
     const flashSymbol = this.vPositions.findIndex(
       (v, index) =>
         v === preset.flashLine && (index * 8) % width === this.advanceX,
@@ -254,10 +198,13 @@ export class TimedVideo implements RasterVideo {
       {
         divider: 8,
         phase: 0,
-        tick: (context) => {
-          const c = context.framePosition;
-          this.captureSymbol(c >>> 3, context.counters[Counter.flash]);
-        },
+        tick: this.flashPostprocessing
+          ? (context) => this.captureSymbol(context.framePosition >>> 3)
+          : (context) =>
+              this.captureSymbol(
+                context.framePosition >>> 3,
+                context.counters[Counter.flash],
+              ),
       },
     ];
   }
@@ -275,18 +222,11 @@ export class TimedVideo implements RasterVideo {
     }
     return this.front;
   }
-  captureSymbol(index: number, flash: number): void {
+  captureSymbol(index: number, flash = 0): void {
     this.readGroup = !!this.activeReadGroups[index];
     const events = this.back.events;
     const mode = Number(this.extendedMode);
-    if (index === 0) {
-      this.back.flashPhase = this.flashPostprocessing
-        ? flash & (1 << this.preset.flashBit)
-          ? 1
-          : 0
-        : undefined;
-      if (events) events.initialExtended = mode;
-    }
+    if (index === 0 && events) events.initialExtended = mode;
     if (events) {
       const previous = events.initialExtended ^ (events.modeCount & 1);
       if (mode !== previous) events.modeTimes[events.modeCount++] = index;
@@ -296,25 +236,47 @@ export class TimedVideo implements RasterVideo {
       ? this.attributeFetch & 255
       : captureAttribute(this.attributeFetch, flash, this.preset.flashBit);
   }
+  private updateAddresses(index: number): void {
+    const x = (index * 8) % this.preset.width;
+    const h = this.hPositions[x];
+    const v = this.vPositions[index];
+    // A0–A7 are shared. V8 is disconnected even in the vertical border.
+    const common = ((v & 0x38) << 2) | ((h >>> 2) & 31);
+    let high = 0x4000;
+    let attributeSelect = 0x1800;
+    if (this.extended) {
+      // A13 = !HB. VB selects the companion page on A14 and clears
+      // attribute A11. Pixel A11 always comes from V6.
+      const hb = this.horizontal[x] & BORDER;
+      const vb = this.vertical[v] & BORDER;
+      high = (hb ? 0 : 0x2000) | (vb ? 0x4000 : 0);
+      if (vb) attributeSelect = 0x1000;
+    }
+    this.pixelAddr = high | common | ((v & 0xc0) << 5) | ((v & 7) << 8);
+    this.attributeAddr = high | common | ((v & 0xc0) << 2) | attributeSelect;
+    this.addressSymbol = index;
+  }
+  private readVideo(
+    bus: Pick<DeviceBus, "readMemory">,
+    symbolIndex: number,
+  ): void {
+    // The first free slot can be anywhere in the group. Reuse the addresses
+    // across its eight slots, but sample live RAM on every granted read.
+    if (symbolIndex !== this.addressSymbol) this.updateAddresses(symbolIndex);
+    const pixel = this.nextFetchIsPixel;
+    const value = bus.readMemory(pixel ? this.pixelAddr : this.attributeAddr);
+    if (pixel) this.pixelFetch = value;
+    else this.attributeFetch = value;
+  }
   fetch(bus: Pick<DeviceBus, "readMemory">, symbolIndex: number): void {
-    if (this.nextFetchIsPixel)
-      this.pixelFetch = bus.readMemory(this.activePixels[symbolIndex]);
-    else
-      this.attributeFetch = bus.readMemory(this.activeAttributes[symbolIndex]);
+    this.readVideo(bus, symbolIndex);
     this.nextFetchIsPixel = !this.nextFetchIsPixel;
   }
   private fetchVisible(
     bus: Pick<DeviceBus, "readMemory">,
     symbolIndex: number,
   ): void {
-    if (this.readGroup) {
-      if (this.nextFetchIsPixel)
-        this.pixelFetch = bus.readMemory(this.activePixels[symbolIndex]);
-      else
-        this.attributeFetch = bus.readMemory(
-          this.activeAttributes[symbolIndex],
-        );
-    }
+    if (this.readGroup) this.readVideo(bus, symbolIndex);
     this.nextFetchIsPixel = !this.nextFetchIsPixel;
   }
   cpuAccess(): void {
@@ -372,7 +334,11 @@ export class TimedVideo implements RasterVideo {
       if (range.start === position) this.back.interruptCount--;
     }
   }
-  finishFrame(): void {
+  finishFrame(frameIndex = 0): void {
+    // The trigger follows all visible slots on these presets. The zero-based
+    // frame index is the divider value that applied to the displayed pixels.
+    if (this.flashPostprocessing)
+      this.back.flashPhase = (frameIndex >>> this.preset.flashBit) & 1 ? 1 : 0;
     const old = this.front;
     this.front = this.back;
     this.back = old;

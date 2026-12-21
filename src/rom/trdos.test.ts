@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { StepId } from "@dcorp80/z80cpu";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { createMachine } from "../machine/machine";
 import { diskFixture } from "../test/trd";
 
@@ -118,17 +118,21 @@ it.each([false, true])(
     expect(m.cpu.nextStep).toBe(StepId.M1_T2_0);
     expect(m.cpu.bus.nHALT).toBe(0);
     const fetches: [StepId, number][] = [];
-    const read = m.bus.readCpuMemory.bind(m.bus);
-    vi.spyOn(m.bus, "readCpuMemory").mockImplementation(
-      (address, opcode, cpu) => {
-        const byte = read(address, opcode, cpu);
-        if (opcode && address === 0x66) fetches.push([cpu.nextStep, byte]);
-        return byte;
-      },
-    );
+    const edge = m.cpu.clockEdge;
+    m.cpu.clockEdge = () => {
+      const { addr, data } = m.cpu.bus;
+      const step = m.cpu.nextStep;
+      if (
+        addr === 0x66 &&
+        data !== undefined &&
+        (step === StepId.M1_T2_0 || step === StepId.NMI_M1_T2_0)
+      )
+        fetches.push([step, data]);
+      edge();
+    };
 
     m.pressDiskMagic();
-    expect(m.cpu.snapshot().nmiPending).toBe(true);
+    expect(m.disk.magicPending).toBe(true);
     expect(m.disk.dosEnabled).toBe(false);
     m.advancePixels(500);
 

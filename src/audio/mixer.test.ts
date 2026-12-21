@@ -128,7 +128,7 @@ it.each([16384, 32768])(
     m.setVideoPreset(LVIV_VIDEO_PRESET);
     m.advanceFrame();
     expect(samples).toBe(
-      Math.floor((LVIV_VIDEO_PRESET.pixelsPerFrame * 48000) / 7000000),
+      Math.floor((PENTAGON_VIDEO_PRESET.pixelsPerFrame * 48000) / 7000000),
     );
     m.advancePixels(509);
     m.configureSound(DEFAULT_SOUND, 44100);

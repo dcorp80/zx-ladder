@@ -136,7 +136,7 @@ it.each([
   [PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET],
   [LVIV_VIDEO_PRESET, PENTAGON_VIDEO_PRESET],
 ])(
-  "retains FLASH across a preset replacement from %s to %s without presenting a partial capture",
+  "clocks FLASH only once when changing from %s to %s after the edge",
   (before, after) => {
     const { current, legacy } = pair(before);
     for (let frame = 0; frame < 15; frame++) {
@@ -153,14 +153,15 @@ it.each([
     current.advanceFrame();
     legacy.advanceFrame();
     expect(current.frameCount).toBe(16);
-    expect(current.counters[Counter.flash]).toBe(17);
+    expect(current.counters[Counter.flash]).toBe(16);
+    expect(current.videoPreset).toBe(after);
     expect(current.hasFrame).toBe(false);
     expect(legacy.hasFrame).toBe(false);
     current.advanceFrame();
     legacy.advanceFrame();
     expect(current.hasFrame).toBe(true);
     expect(current.frameCount).toBe(17);
-    expect(current.counters[Counter.flash]).toBe(18);
+    expect(current.counters[Counter.flash]).toBe(17);
     expect(completed(current).flashPhase).toBe(1);
     const pixel = paperPixel(current);
     expect([

@@ -497,6 +497,29 @@ it("recycles bounded stereo PCM buffers and keeps executing when playback is bac
   }
 });
 
+it("retains a pending preset through pause and stops a frame step at the old wrap", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const h = harness();
+  try {
+    h.send({ type: "step", pixels: 37 });
+    h.send({ type: "run", value: true });
+    h.send({ type: "video", preset: LVIV_VIDEO_PRESET }, 1);
+    const paused = h.send({ type: "run", value: false }, 2);
+    expect(paused.state?.videoPresetPending).toBe(true);
+    expect(paused.state?.framePosition).toBe(37);
+    const wrap = h.send({ type: "step" }, 2);
+    expect(wrap.state?.videoPresetPending).toBe(false);
+    expect(wrap.state?.framePosition).toBe(0);
+    expect(h.ticks()).toBe(PENTAGON_VIDEO_PRESET.pixelsPerFrame);
+    expect(wrap.state?.counters[Counter.v]).toBe(LVIV_VIDEO_PRESET.vOrigin);
+    h.send({ type: "step" }, 2);
+    const frame = h.messages.find((message) => message.type === "frame");
+    expect(frame?.bytes.length).toBe(LVIV_VIDEO_PRESET.pixelsPerFrame * 4);
+  } finally {
+    h.engine.dispose();
+  }
+});
+
 it("defers host video changes to the next frame while running", () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
   const h = harness(true);

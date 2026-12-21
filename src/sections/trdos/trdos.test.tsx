@@ -170,7 +170,7 @@ it("shows catalog, protects dirty deletion, retains media on cold boot and persi
     await store.importDosRom(file("trdos.rom", new Uint8Array(16384)));
     expect(magic).toBeEnabled();
     fireEvent.click(magic);
-    expect((store.machine() as Machine).cpu.snapshot().nmiPending).toBe(true);
+    expect((store.machine() as Machine).disk.magicPending).toBe(true);
     await waitFor(() => expect(store.disks()?.[0].name).toBe("blank-a.trd"));
     expect((await backend.loadRom())?.name).toBe("48.rom");
     expect((await backend.loadRom("trdos"))?.name).toBe("trdos.rom");

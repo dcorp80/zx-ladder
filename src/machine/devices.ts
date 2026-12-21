@@ -255,6 +255,10 @@ export class DeviceBus {
       ? direct(address) & 255
       : this.readInterceptedMemory(address, page, true);
   }
+  /** The NMI return PC is on the bus, but no opcode executes here. */
+  readDiscardedM1(address: number): number {
+    return this.readMemory(address);
+  }
   readMemory(address: number): number {
     const page = address >>> 8;
     const direct = this.directMemory[page];

@@ -335,6 +335,7 @@ it("reuses one video reader across chunks and presets while observing live bus a
   m.setExtendedMode(true);
   expect(reader.readMemory(0x4000)).toBe(44);
   m.setVideoPreset(LVIV_VIDEO_PRESET);
+  m.advanceFrame();
   observe();
   m.advancePixels(1024);
   expect(adapters.size).toBe(1);

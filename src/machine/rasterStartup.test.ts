@@ -4,6 +4,7 @@ import {
   LVIV_VIDEO_PRESET,
   PENTAGON_VIDEO_PRESET,
 } from "../devices/videoPresets";
+import { scriptedBus } from "../test/scriptedBus";
 import { CPU_LOAD_SAMPLE_FRAMES } from "./config";
 import { Counter } from "./counters";
 import { createMachine } from "./machine";
@@ -123,7 +124,7 @@ it("keeps the Pentagon border sample offset across startup partial flushes", () 
 it("clocks INT and FLASH during the first frame and retains FLASH at wrap", () => {
   const machine = fixture();
   machine.cpu.clockEdge = () => {};
-  machine.counters[Counter.flash] = 15;
+  machine.counters[Counter.frames] = machine.counters[Counter.flash] = 15;
   const interruptPosition = 314 * 448 - 8;
   machine.advancePixels(interruptPosition - machine.framePosition);
   expect(machine.cpu.bus.nINT).toBe(1);
@@ -193,23 +194,27 @@ it("keeps startup progress and presentable video through a warm CPU reset", () =
   expect(machine.hasFrame).toBe(true);
 });
 
-it("preserves preset replacement phase and hides only its incomplete capture", () => {
+it("finishes the old raster and starts the requested preset at its origin", () => {
   const machine = fixture();
   machine.cpu.clockEdge = () => {};
+  const old = machine.video;
   machine.advancePixels(37);
   expect(machine.takeElapsedTicks()).toBe(37);
   machine.setVideoPreset(LVIV_VIDEO_PRESET);
   expect(machine.framePosition).toBe(37);
-  expect(machine.counters[Counter.h]).toBe(machine.video.hPositions[37]);
-  expect(machine.counters[Counter.v]).toBe(machine.video.vPositions[37 >>> 3]);
-  expect(machine.hasFrame).toBe(false);
+  expect(machine.video).toBe(old);
+  expect(machine.videoPreset).toBe(PENTAGON_VIDEO_PRESET);
   expect(machine.takeElapsedTicks()).toBe(0);
   machine.advanceFrame();
-  expect(machine.video.hasFrame).toBe(true);
+  expect(old.hasFrame).toBe(true);
   expect(machine.hasFrame).toBe(false);
   expect(machine.frameCount).toBe(1);
+  expect(machine.framePosition).toBe(0);
+  expect(machine.videoPreset).toBe(LVIV_VIDEO_PRESET);
+  expect(machine.counters[Counter.h]).toBe(LVIV_VIDEO_PRESET.hOrigin);
+  expect(machine.counters[Counter.v]).toBe(LVIV_VIDEO_PRESET.vOrigin);
   expect(machine.takeElapsedTicks()).toBe(
-    LVIV_VIDEO_PRESET.pixelsPerFrame - 37,
+    PENTAGON_VIDEO_PRESET.pixelsPerFrame - 37,
   );
   machine.advanceFrame();
   expect(machine.hasFrame).toBe(true);
@@ -222,20 +227,37 @@ it("preserves preset replacement phase and hides only its incomplete capture", (
   expect(machine.hasFrame).toBe(true);
 });
 
-it("excludes a partial preset capture from full-frame CPU-load sampling", () => {
+it("starts a fresh CPU-load window at the preset boundary", () => {
   const machine = fixture();
-  machine.cpu.clockEdge = () => {};
-  machine.cpu.bus.nHALT = 0;
+  const bus = scriptedBus(machine.cpu);
+  bus.nHALT = 0;
   machine.advancePixels(37);
   machine.setVideoPreset(LVIV_VIDEO_PRESET);
   machine.advanceFrame();
   expect(machine.cpuLoad).toBeNull();
-  machine.cpu.bus.nHALT = 1;
+  bus.nHALT = 1;
   for (let frame = 0; frame < CPU_LOAD_SAMPLE_FRAMES - 1; frame++)
     machine.advanceFrame();
   expect(machine.cpuLoad).toBeNull();
   machine.advanceFrame();
   expect(machine.cpuLoad).toBe(100);
+});
+
+it("applies only the last preset on a multi-frame advance", () => {
+  const m = fixture();
+  const old = PENTAGON_VIDEO_PRESET.pixelsPerFrame;
+  const next = LVIV_VIDEO_PRESET.pixelsPerFrame;
+  m.advancePixels(old - 3);
+  m.setVideoPreset({ ...PENTAGON_VIDEO_PRESET, id: "superseded" });
+  m.setVideoPreset(LVIV_VIDEO_PRESET);
+  m.advancePixels(0);
+  expect(m.videoPreset).toBe(PENTAGON_VIDEO_PRESET);
+  expect(m.advancePixels(3 + 2 * next + 7)).toBe(3);
+  expect(m.videoPreset).toBe(LVIV_VIDEO_PRESET);
+  expect(m.framePosition).toBe(7);
+  expect(m.hasFrame).toBe(true);
+  expect(m.counters[Counter.flash]).toBe(3);
+  expect(m.takeElapsedTicks()).toBe(old + 2 * next + 7);
 });
 
 it("does not hide a full first capture when the power-on phase is already zero", () => {

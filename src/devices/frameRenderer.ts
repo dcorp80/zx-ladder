@@ -1,10 +1,8 @@
 import { createCaptureEvents } from "./captureEvents";
+import { BLANK, BORDER, createRasterSignals, SYNC } from "./rasterSignals";
 import type { CapturePlanes } from "./video";
 import type { VideoPreset } from "./videoPresets";
 
-const BORDER = 1,
-  BLANK = 2,
-  SYNC = 4;
 // Building through byte views gives native-endian words on every host.
 const paletteBytes = new Uint8Array(19 * 4);
 for (let i = 0; i < 16; i++) {
@@ -120,32 +118,7 @@ export function renderCapturedFrame(
 
 // Static output geometry only; address arbitration remains in TimedVideo.
 export function createRasterMasks(preset: VideoPreset): number[] {
-  const { width, height, pixelsPerFrame } = preset;
-  const masks = new Array<number>(pixelsPerFrame).fill(0);
-  const advanceX =
-    ((preset.vAdvance - preset.hOrigin + width / 2) % (width / 2)) * 2;
-  const inside = (v: number, r: readonly [number, number]) =>
-    r[0] < r[1] ? v >= r[0] && v < r[1] : v >= r[0] || v < r[1];
-  for (let c = 0; c < pixelsPerFrame; c++) {
-    const x = c % width,
-      y = Math.floor(c / width);
-    const h =
-      preset.hReload +
-      ((Math.floor(x / 2) + preset.hOrigin - preset.hReload) % (width / 2));
-    const v =
-      (preset.vOrigin + y + (advanceX > 0 && x >= advanceX ? 1 : 0)) % height;
-    masks[c] =
-      (inside(h, preset.hBorder) || v >= preset.vPaperEnd ? BORDER : 0) |
-      (inside(h, preset.hBlank) || inside(v, preset.vBlank) ? BLANK : 0) |
-      (inside(h, preset.hSync) || inside(v, preset.vSync) ? SYNC : 0);
-  }
-  const border = masks.map((v) => v & BORDER),
-    delay = preset.borderShift * 2;
-  for (let c = 0; c < pixelsPerFrame; c++)
-    masks[c] =
-      (masks[c] & ~BORDER) |
-      border[(c - delay + pixelsPerFrame) % pixelsPerFrame];
-  return masks;
+  return createRasterSignals(preset).masks;
 }
 
 export interface RasterViewport {

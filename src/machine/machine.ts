@@ -1,4 +1,4 @@
-import { StepId, Z80Cpu } from "@dcorp80/z80cpu";
+import { Z80Cpu } from "@dcorp80/z80cpu";
 import { AySynth } from "../audio/aySynth";
 import {
   SoundMixer,
@@ -13,6 +13,7 @@ import { KempstonDevice, type KempstonInput } from "../devices/kempston";
 import { KeyboardDevice } from "../devices/keyboard";
 import { Mcu } from "../devices/mcu";
 import { BankedMemory } from "../devices/memory";
+import { NmiController } from "../devices/nmi";
 import { PortFeInputDevice } from "../devices/portFeInput";
 import { ServiceDevice } from "../devices/service";
 import {
@@ -42,6 +43,17 @@ import {
 import { Counter, createCounters } from "./counters";
 import { type ClockContext, type Device, DeviceBus } from "./devices";
 import { IO_MAX_BATCH_TICKS } from "./ioCapture";
+
+// Z80 outputPins are active high. Floating strobes have their assertion
+// bits clear, but cannot supply the inactive level of a new request edge.
+const M1 = 0x01,
+  MREQ = 0x02,
+  RD = 0x04,
+  WR = 0x08,
+  IORQ = 0x10,
+  RFSH = 0x20;
+const UNDEFINED_MREQ_RD = 0x40,
+  UNDEFINED_IORQ_WR = 0x80;
 
 export interface MachineOptions {
   rom: Uint8Array;
@@ -202,12 +214,14 @@ export class Machine implements ClockContext {
   private nextAudioFlush = IO_MAX_BATCH_TICKS;
   // One adapter per machine; reads observe live mode, paging and rebuilt buses.
   private readonly videoMemory: Pick<DeviceBus, "readMemory"> = {
-    readMemory: (address) =>
-      this.video.extendedMode || this.memory.expanded
-        ? this.screenMemory.readMemory(address)
-        : this.bus.readMemory(address),
+    readMemory: (address) => {
+      if (this.video.extendedMode)
+        return this.memory.readExtendedScreen(address);
+      return this.memory.expanded
+        ? this.memory.readScreen(address)
+        : this.bus.readMemory(address);
+    },
   };
-  private readonly screenMemory: Pick<DeviceBus, "readMemory">;
   readonly border: BorderDevice;
   readonly rtc = new GlukRtc();
   setRtcEnabled(enabled: boolean): void {
@@ -266,12 +280,13 @@ export class Machine implements ClockContext {
   cpuLoad: number | null = null;
   private requestedTurbo: boolean;
   private mode48k: boolean;
-  private partialFrame = false;
-  private frameReady = false;
+  readonly deferredVideoConfiguration = true;
+  private pendingPreset?: VideoPreset;
+  private flashClocked = false;
+  readonly nmi = new NmiController();
   private resetHeld = false;
   private resetHalfCycles = 0;
-  private previousMreq: 0 | 1 | undefined = 1;
-  private previousIorq: 0 | 1 | undefined = 1;
+  private previousPins = 0;
   private interruptRemaining = 0;
   private readonly extraDevices: readonly Device[];
   private readonly defaultVideoFactory: boolean;
@@ -333,12 +348,6 @@ export class Machine implements ClockContext {
           label: "128K · no contention",
         }
       : MACHINE_CONFIG;
-    this.screenMemory = {
-      readMemory: (address) =>
-        this.video.extendedMode
-          ? this.memory.readExtendedScreen(address)
-          : this.memory.readScreen(address),
-    };
     this.tapes = new TapeDeck(
       this.memory,
       this.keyboard,
@@ -356,6 +365,7 @@ export class Machine implements ClockContext {
         this.kempston.clearButtons();
         this.service.dosChanged(active);
       },
+      this.nmi,
     );
     this.dos = new TrdosService(this.memory, this.disk, (bytes) =>
       this.tapes.startDisk(bytes),
@@ -410,10 +420,21 @@ export class Machine implements ClockContext {
       ...this.extraDevices,
     ]);
   }
-  /** Replace raster geometry while preserving the running clock phase. */
+  get videoPresetPending(): boolean {
+    return this.pendingPreset !== undefined;
+  }
+  /** Finish the active raster first. Repeated selections replace the request. */
   setVideoPreset(preset: VideoPreset): void {
     validateVideoPreset(preset);
-    const position = this.framePosition % preset.pixelsPerFrame;
+    this.flushAudio();
+    if (this.framePosition !== 0) {
+      this.pendingPreset = preset;
+      return;
+    }
+    this.applyVideoPreset(preset);
+  }
+
+  private applyVideoPreset(preset: VideoPreset): void {
     const video = this.videoFactory(preset);
     video.extendedMode = this.video.extendedMode;
     this.configureVideo(video);
@@ -422,32 +443,25 @@ export class Machine implements ClockContext {
       (h) =>
         this.clocks.find((old) => old.tick === h.tick) ?? {
           divider: h.divider,
-          remaining: video.clock?.includes(h)
-            ? (h.phase - (position % h.divider) + h.divider) % h.divider
-            : h.phase,
+          remaining: h.phase,
           tick: h.tick,
         },
     );
-    this.flushAudio();
-    this.borderFrameOffset = position;
-    this.borderCapturedEnd = position;
+    this.pendingPreset = undefined;
     this.videoPreset = preset;
     this.timing = rasterTiming(preset);
     this.video = video;
     this.updateInterruptPosition();
     this.bus = bus;
     this.clocks = clocks;
-    this.framePosition = position;
-    this.partialFrame = position !== 0;
-    this.frameReady = false;
     this.sampledInterrupt = false;
     this.haltedSlots = 0;
     this.loadSampleFrames = 0;
     this.cpuLoad = null;
     this.interruptRemaining = 0;
     this.cpu.bus.nINT = 1;
-    this.counters[Counter.h] = video.hPositions[position % preset.width];
-    this.counters[Counter.v] = video.vPositions[position >>> 3];
+    this.counters[Counter.h] = video.hPositions[0];
+    this.counters[Counter.v] = video.vPositions[0];
   }
 
   get frameCount(): number {
@@ -457,7 +471,7 @@ export class Machine implements ClockContext {
     return this.turbo;
   }
   get hasFrame(): boolean {
-    return this.frameReady && this.video.hasFrame;
+    return this.video.hasFrame;
   }
   /** Resolve counter wiring once, including V advance within a raster line. */
   private positionForCounter(line: number, x: number): number {
@@ -497,6 +511,7 @@ export class Machine implements ClockContext {
   }
   private applyReset(pressed: boolean, rewindUserTape: boolean): void {
     if (pressed && !this.resetHeld) {
+      this.nmi.reset();
       this.interruptMode.reset();
       this.resetHalfCycles = 6;
       this.mcu.reset(this.mode48k ? 0x30 : 0);
@@ -507,15 +522,32 @@ export class Machine implements ClockContext {
       this.service.reset(rewindUserTape);
     }
     this.resetHeld = pressed;
-    this.cpu.bus.nRESET = this.resetHeld || this.resetHalfCycles > 0 ? 0 : 1;
-    this.ay.setReset(this.cpu.bus.nRESET === 0);
+    if (pressed) {
+      this.cpu.bus.nRESET = 0;
+      this.ay.setReset(true);
+    } else if (this.resetHalfCycles === 0 && !this.cpu.bus.nRESET)
+      this.releaseReset(this.cpu.bus);
+  }
+  private releaseReset(b: Z80Cpu["bus"]): void {
+    // Hold peripheral latches clear by inhibiting CPU strobes throughout RESET.
+    // Sample the final levels so a carried request cannot become a fresh edge.
+    this.previousPins = b.outputPins;
+    this.interruptMode.reset();
+    b.nRESET = 1;
+    this.ay.setReset(false);
   }
 
   setDosRom(bytes: Uint8Array | null): void {
     this.disk.setRom(bytes);
   }
   pressDiskMagic(): void {
-    this.disk.pressMagic(this.cpu, this.service.mayEnterServiceRoutine);
+    if (this.cpu.bus.nRESET) this.disk.pressMagic();
+  }
+  /** Pulse at a non-prefix opcode read, before the CPU samples interrupts.
+   * The next M1 memory read is discarded, even if its address is 0066h. */
+  signalNmi(halted = false): void {
+    this.nmi.pulse(halted);
+    this.cpu.nmi();
   }
   createDisk(drive: DiskDrive): void {
     this.disk.createDisk(drive);
@@ -555,39 +587,60 @@ export class Machine implements ClockContext {
     this.tapes.load(bytes, name, reset);
   }
 
-  /** Service a newly asserted request at its memory-slot sampling phase. */
-  private serviceIorq(b: Z80Cpu["bus"]): void {
-    const request = this.previousIorq === 1 && b.nIORQ === 0;
-    this.previousIorq = b.nIORQ;
-    if (!request) return;
-    if (b.nM1 === 0) {
+  /** Sample every half-cycle, including the rising edge inside a Turbo slot. */
+  private samplePins(b: Z80Cpu["bus"], pins: number): void {
+    if (pins === M1 && this.nmi.pending) this.nmi.latchAddress(b.addr);
+    if (
+      !(pins & IORQ) ||
+      this.previousPins & (IORQ | UNDEFINED_IORQ_WR) ||
+      !b.nRESET
+    )
+      return;
+    // Port reads can consume data. A later exception must not replay this
+    // strobe when the same slot is retried. MREQ remains independently retryable.
+    this.previousPins |= IORQ;
+    if (pins & M1) {
       this.bus.acknowledgeInterrupt();
       b.data = 255;
       this.interruptRemaining = 0;
       b.nINT = 1;
       return;
     } else if (b.addr !== undefined) {
-      if (b.nRD === 0) {
+      if (pins & RD) {
         b.data = this.bus.readCpuIo(b.addr);
-      } else if (b.nWR === 0 && b.data !== undefined)
+      } else if (pins & WR && b.data !== undefined)
         this.bus.writeIo(b.addr, b.data);
     }
   }
 
   private cpuEdge(b: Z80Cpu["bus"]): void {
     this.cpu.clockEdge();
-    // A request produced under reset must not leak into the next slot after
-    // the stretched reset is released below.
     if (b.nRESET === 0) {
-      this.previousIorq = b.nIORQ;
       if (this.resetHalfCycles > 0) this.resetHalfCycles--;
-      if (!this.resetHeld && this.resetHalfCycles === 0) {
-        b.nRESET = 1;
-        this.ay.setReset(false);
-      }
+      if (!this.resetHeld && this.resetHalfCycles === 0) this.releaseReset(b);
     }
 
     this.counters[Counter.cpuEdges]++;
+  }
+
+  private nmiFetch(address: number, bus: CpuMemoryBus): number {
+    const nmi = this.nmi;
+    if (!nmi.waiting) {
+      // MREQ + RD qualify the latched address before this read selects its byte.
+      nmi.consumeVector();
+      return bus.readCpuMemory(address, true, this.cpu);
+    }
+    // Paging and service traps must run first. A capture racing DOS entry
+    // can cancel its request while this very opcode is being resolved.
+    const byte = bus.readCpuMemory(address, true, this.cpu);
+    const halted = this.cpu.bus.nHALT === 0;
+    if (
+      nmi.waiting &&
+      !this.service.routineActive &&
+      (halted || this.interruptMode.canSignalAfter(byte))
+    )
+      this.signalNmi(halted || this.interruptMode.decodesHalt(byte));
+    return byte;
   }
 
   private flushAudio(): void {
@@ -596,19 +649,35 @@ export class Machine implements ClockContext {
     this.nextAudioFlush = this.elapsedTicks + IO_MAX_BATCH_TICKS;
   }
 
-  /** One resumable loop; each iteration is exactly one 7 MHz raster slot. */
+  /** A request may span multiple frame sizes and video buses. */
   advancePixels(
     count: number,
-    memoryBus: CpuMemoryBus = this.bus,
+    memoryBus?: CpuMemoryBus,
     maskInterrupt = false,
   ): number {
     if (!Number.isSafeInteger(count) || count < 0)
       throw new RangeError("Pixel count must be a nonnegative safe integer");
     const framesBefore = this.frameCount;
-    // Configuration is stable for this synchronous execution chunk. Device
-    // hooks still observe live counters, frame position and CPU pin values.
+    while (count > 0) {
+      const slots = Math.min(
+        count,
+        this.timing.pixelsPerFrame - this.framePosition,
+      );
+      this.advanceRaster(slots, memoryBus ?? this.bus, maskInterrupt);
+      count -= slots;
+      if (this.framePosition === 0 && this.pendingPreset)
+        this.applyVideoPreset(this.pendingPreset);
+    }
+    return this.frameCount - framesBefore;
+  }
+
+  /** Geometry, bus and clock hooks stay fixed until the frame ends. */
+  private advanceRaster(
+    count: number,
+    bus: CpuMemoryBus,
+    maskInterrupt: boolean,
+  ): void {
     const video = this.video;
-    const bus = memoryBus;
     const service = this.service;
     const videoMemory = this.videoMemory;
     const counters = this.counters;
@@ -620,109 +689,127 @@ export class Machine implements ClockContext {
     const { hPositions, vPositions } = video;
     const interruptPosition = this.interruptPosition;
     const flashPosition = this.flashPosition;
-    const requested = count;
-    let position = this.framePosition;
+    const start = this.framePosition;
+    const end = start + count;
+    let position = start;
     let symbolClockRemaining = symbolClock?.remaining ?? 0;
     try {
-      while (count > 0) {
-        const turbo = this.turbo;
-        const symbolIndex = position >>> 3;
-        counters[Counter.h] = hPositions[position % width];
-        counters[Counter.v] = vPositions[symbolIndex];
-        if (position === interruptPosition) this.interruptRemaining = width;
-        const b = this.cpu.bus;
-        b.nINT = this.interruptRemaining > 0 && !maskInterrupt ? 0 : 1;
-        if (symbolClock) {
-          if (symbolClockRemaining === 0) {
-            if (position === flashPosition) counters[Counter.flash]++;
-            symbolClock.tick(this);
-            symbolClockRemaining = 8;
-          }
-        } else {
-          if (position === flashPosition) counters[Counter.flash]++;
-          for (const hook of clocks) {
-            if (hook.remaining === 0) {
-              hook.tick(this);
-              hook.remaining = hook.divider;
+      while (position < end) {
+        // Enter the trigger slot before clocking devices. A chunk ending at
+        // the edge leaves it for the next call. Retrying a failed slot must
+        // not clock the divider twice.
+        if (position === flashPosition && !this.flashClocked) {
+          counters[Counter.flash]++;
+          this.flashClocked = true;
+        }
+        const stop =
+          position < flashPosition ? Math.min(end, flashPosition) : end;
+        do {
+          const turbo = this.turbo;
+          const symbolIndex = position >>> 3;
+          counters[Counter.h] = hPositions[position % width];
+          counters[Counter.v] = vPositions[symbolIndex];
+          if (position === interruptPosition) this.interruptRemaining = width;
+          const b = this.cpu.bus;
+          b.nINT = this.interruptRemaining > 0 && !maskInterrupt ? 0 : 1;
+          if (symbolClock) {
+            if (symbolClockRemaining === 0) {
+              symbolClock.tick(this);
+              symbolClockRemaining = 8;
             }
-          }
-        }
-
-        this.serviceIorq(b);
-        const request =
-          this.previousMreq === 1 && b.nMREQ === 0 && b.nRFSH === 1;
-        if (request && b.addr !== undefined) {
-          if (b.nRD === 0) {
-            const opcode = b.nM1 === 0;
-            b.data = bus.readCpuMemory(b.addr, opcode, this.cpu);
-            if (opcode && b.nHALT !== 0 && this.cpu.nextStep === StepId.M1_T2_0)
-              this.interruptMode.observe(b.data);
-          } else if (b.nRD === 1 && b.data !== undefined) {
-            bus.writeMemory(b.addr, b.data);
-          }
-          video.cpuAccess();
-        } else video.fetch(videoMemory, symbolIndex);
-
-        // Observe before the CPU edges: their request is serviced next slot.
-        this.previousMreq = b.nMREQ;
-        if (b.nHALT === 0) this.haltedSlots++;
-        if (turbo) {
-          this.cpuEdge(b);
-          // M1 can release MREQ on this rising edge before refresh asserts it
-          // again on the final falling edge. Retain that intervening high.
-          this.previousMreq = b.nMREQ;
-          this.serviceIorq(b);
-        }
-        const interrupt = b.nINT === 0;
-        if (interrupt !== this.sampledInterrupt) {
-          video.captureInterrupt(position, interrupt);
-          this.sampledInterrupt = interrupt;
-        }
-        this.cpuEdge(b);
-        // Both fixed dividers fall at the end of odd memory slots. Switching
-        // here preserves rising/falling alignment without inserting an edge.
-        if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
-        if (symbolClock) symbolClockRemaining--;
-        else for (const hook of clocks) hook.remaining--;
-        if (this.interruptRemaining > 0) this.interruptRemaining--;
-        position++;
-        this.elapsedTicks++;
-        this.framePosition = position;
-        count--;
-        if (position === pixelsPerFrame) {
-          position = this.framePosition = 0;
-          if (this.partialFrame) {
-            this.partialFrame = false;
-            this.haltedSlots = 0;
-            this.loadSampleFrames = 0;
           } else {
-            this.frameReady = true;
-            if (++this.loadSampleFrames === CPU_LOAD_SAMPLE_FRAMES) {
-              this.cpuLoad =
-                100 *
-                (1 -
-                  this.haltedSlots / (pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES));
-              this.haltedSlots = 0;
-              this.loadSampleFrames = 0;
+            for (const hook of clocks) {
+              if (hook.remaining === 0) {
+                hook.tick(this);
+                hook.remaining = hook.divider;
+              }
             }
           }
-          this.flushAudio();
-          // Advancing colour needs future samples at the frame tail. Hold the
-          // final elapsed colour there; both built-in presets blank this seam.
-          this.captureBorderOutput(
-            this.borderCapturedEnd,
-            pixelsPerFrame,
-            this.borderHistory[MAX_BORDER_SAMPLE_OFFSET_TICKS - 1],
-          );
-          this.borderFrameOffset = 0;
-          this.borderCapturedEnd = 0;
-          video.finishFrame();
-          this.keyboard.advanceFrame();
-          service.frame(b.nRESET === 0);
-          counters[Counter.frames]++;
-        } else if (this.elapsedTicks === this.nextAudioFlush) this.flushAudio();
+
+          const pins = b.outputPins;
+          this.samplePins(b, pins);
+          const request =
+            (pins & (MREQ | RFSH)) === MREQ &&
+            !(this.previousPins & (MREQ | UNDEFINED_MREQ_RD));
+          if (request && b.nRESET && b.addr !== undefined) {
+            if (pins & RD) {
+              const opcode = (pins & M1) !== 0;
+              if (opcode && this.nmi.discarding) {
+                this.nmi.discard();
+                service.suspend();
+                b.data = bus.readDiscardedM1(b.addr);
+              } else {
+                if (opcode && this.nmi.pending)
+                  b.data = this.nmiFetch(b.addr, bus);
+                else b.data = bus.readCpuMemory(b.addr, opcode, this.cpu);
+                if (opcode && b.nHALT !== 0) this.interruptMode.observe(b.data);
+              }
+            } else if (b.data !== undefined) {
+              // Pentagon writes at MREQ assertion with RD inactive. WR follows
+              // one T-state later, after this memory slot has been granted.
+              bus.writeMemory(b.addr, b.data);
+            }
+            video.cpuAccess();
+          } else video.fetch(videoMemory, symbolIndex);
+
+          // Observe before the CPU edges: their request is serviced next slot.
+          this.previousPins = pins;
+          if (b.nHALT === 0) this.haltedSlots++;
+          if (turbo) {
+            this.cpuEdge(b);
+            // M1 can release MREQ on this rising edge before refresh asserts it
+            // again on the final falling edge. Retain that intervening high.
+            const risingPins = b.outputPins;
+            this.samplePins(b, risingPins);
+            this.previousPins = risingPins;
+          }
+          const interrupt = b.nINT === 0;
+          if (interrupt !== this.sampledInterrupt) {
+            video.captureInterrupt(position, interrupt);
+            this.sampledInterrupt = interrupt;
+          }
+          this.cpuEdge(b);
+          // Both fixed dividers fall at the end of odd memory slots. Switching
+          // here preserves rising/falling alignment without inserting an edge.
+          if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
+          if (symbolClock) symbolClockRemaining--;
+          else for (const hook of clocks) hook.remaining--;
+          if (this.interruptRemaining > 0) this.interruptRemaining--;
+          position++;
+          this.elapsedTicks++;
+          this.framePosition = position;
+          if (
+            this.elapsedTicks === this.nextAudioFlush &&
+            position !== pixelsPerFrame
+          )
+            this.flushAudio();
+        } while (position < stop);
       }
-      return this.frameCount - framesBefore;
+      if (position === pixelsPerFrame) {
+        this.framePosition = 0;
+        this.flashClocked = false;
+        if (++this.loadSampleFrames === CPU_LOAD_SAMPLE_FRAMES) {
+          this.cpuLoad =
+            100 *
+            (1 - this.haltedSlots / (pixelsPerFrame * CPU_LOAD_SAMPLE_FRAMES));
+          this.haltedSlots = 0;
+          this.loadSampleFrames = 0;
+        }
+        this.flushAudio();
+        // Advancing colour needs future samples at the frame tail. Hold the
+        // final elapsed colour there; both built-in presets blank this seam.
+        this.captureBorderOutput(
+          this.borderCapturedEnd,
+          pixelsPerFrame,
+          this.borderHistory[MAX_BORDER_SAMPLE_OFFSET_TICKS - 1],
+        );
+        this.borderFrameOffset = 0;
+        this.borderCapturedEnd = 0;
+        video.finishFrame(counters[Counter.frames]);
+        this.keyboard.advanceFrame();
+        service.frame(this.cpu.bus.nRESET === 0);
+        counters[Counter.frames]++;
+      }
     } catch (cause) {
       // A failed slot may already have changed the fetch latches. Resume full
       // reads until replacing the video device, while retaining clock phase.
@@ -731,7 +818,7 @@ export class Machine implements ClockContext {
     } finally {
       // Preserve the countdown even if another phase of the slot throws.
       if (symbolClock) symbolClock.remaining = symbolClockRemaining;
-      this.pendingTicks += requested - count;
+      this.pendingTicks += position - start;
     }
   }
   advanceFrame(): void {

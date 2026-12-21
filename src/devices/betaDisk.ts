@@ -1,4 +1,3 @@
-import { StepId, type Z80Cpu } from "@dcorp80/z80cpu";
 import {
   createTrd,
   type TrdFile,
@@ -9,18 +8,14 @@ import {
 } from "../files/trd";
 import type { Device, IoClaim } from "../machine/devices";
 import { type BankedMemory, ExtensionRom } from "./memory";
+import { NmiController, type NmiTarget } from "./nmi";
+
 export type DiskDrive = 0 | 1;
 
 const SECTORS_PER_SIDE = 16;
 const SECTOR_BYTES = 256;
 // At 250 kbit/s a byte takes 32 µs, or 224 slots of the 7 MHz machine clock.
 const DISK_BYTE_TICKS = 224;
-
-enum MagicState {
-  Idle,
-  AwaitingGuestFetch,
-  AwaitingVector,
-}
 
 interface DriveMedia {
   bytes?: Uint8Array;
@@ -40,7 +35,7 @@ export interface DiskState {
   dosEnabled: boolean;
 }
 /** Functional sector controller: immediate seeks and demand-driven transfers. */
-export class BetaDisk implements Device {
+export class BetaDisk implements Device, NmiTarget {
   readonly id = "beta-disk";
   readonly io: IoClaim[];
   private readonly pageOnFetch = (address: number) => {
@@ -48,25 +43,6 @@ export class BetaDisk implements Device {
     return undefined;
   };
   readonly cpuReads = [
-    {
-      firstPage: 0,
-      lastPage: 0,
-      opcodeOnly: true,
-      read: (address: number, _opcode: boolean, cpu: Z80Cpu) => {
-        // NMI can be requested during an ordinary fetch at 0066h or issue
-        // its throwaway M1 there. Only the vector opcode consumes Magic.
-        if (
-          address === 0x0066 &&
-          this.magic === MagicState.AwaitingVector &&
-          !cpu.ctl.nmiFf &&
-          cpu.nextStep !== StepId.NMI_M1_T2_0
-        ) {
-          this.magic = MagicState.Idle;
-          this.dosEnabled = true;
-        }
-        return undefined;
-      },
-    },
     {
       firstPage: 0x3d,
       lastPage: 0x3d,
@@ -120,12 +96,8 @@ export class BetaDisk implements Device {
     if (this.selected) this.selected.dirty = value;
   }
   romRequired = false;
-  private magic = MagicState.Idle;
   get magicPending() {
-    return this.magic !== MagicState.Idle;
-  }
-  get waitingForMagicFetch(): boolean {
-    return this.magic === MagicState.AwaitingGuestFetch;
+    return this.nmi.owns(this);
   }
   private dosActive = false;
   get dosEnabled(): boolean {
@@ -150,16 +122,12 @@ export class BetaDisk implements Device {
       this.dosEnabled = true;
     }
   }
-  pressMagic(cpu: Z80Cpu, waitForGuestFetch: boolean): void {
-    if (!this.rom || this.magic !== MagicState.Idle || cpu.ctl.nmiAck) return;
+  pressMagic(): void {
+    if (!this.rom || !this.nmi.request(this)) return;
     if (!this.media[0].bytes) this.createDisk(0);
-    if (waitForGuestFetch) this.magic = MagicState.AwaitingGuestFetch;
-    else this.signalMagic(cpu);
   }
-  signalMagic(cpu: Z80Cpu): void {
-    if (cpu.ctl.nmiAck) return; // The Z80 ignores a second edge during NMI acknowledge.
-    this.magic = MagicState.AwaitingVector;
-    cpu.nmi();
+  onNmiVector(selected: boolean): void {
+    if (selected) this.dosEnabled = true;
   }
   rom?: number[];
   track = 0;
@@ -211,6 +179,7 @@ export class BetaDisk implements Device {
       "expanded" | "romIndex" | "selectGuestRom" | "registerRom"
     >,
     private readonly dosChanged?: (active: boolean) => void,
+    private readonly nmi = new NmiController(),
   ) {
     this.io = [0x1f, 0x3f, 0x5f, 0x7f, 0xff].map((lowValue) => ({
       lowMask: 255,
@@ -290,7 +259,7 @@ export class BetaDisk implements Device {
     this.media[drive] = this.emptyMedia();
   }
   reset() {
-    this.magic = MagicState.Idle;
+    this.nmi.cancel(this);
     this.dosEnabled = false;
     this.resetController();
   }
@@ -311,7 +280,7 @@ export class BetaDisk implements Device {
     if (bytes !== null && bytes.length !== 16384)
       throw new Error("TR-DOS ROM must be exactly 16 KiB.");
     this.rom = bytes === null ? undefined : Array.from(bytes);
-    if (bytes === null) this.magic = MagicState.Idle;
+    if (bytes === null) this.nmi.cancel(this);
     else this.romRequired = false;
     this.paging?.registerRom(ExtensionRom.Disk, this.rom);
     if (this.dosActive)

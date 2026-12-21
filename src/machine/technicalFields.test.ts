@@ -105,9 +105,7 @@ it("advances skipped fetch phase and resumes generic reads immediately", () => {
   video.fetch({ readMemory }, 0);
   video.showTechnicalFields = true;
   video.fetch({ readMemory }, 0);
-  expect(readMemory).toHaveBeenCalledExactlyOnceWith(
-    video.attributeAddresses[0],
-  );
+  expect(readMemory).toHaveBeenCalledExactlyOnceWith(0x5bd1);
   expect(video.nextFetchIsPixel).toBe(true);
 });
 
@@ -143,7 +141,9 @@ it.each(["interceptor", "clock", "video factory"])(
     expect(reads).toHaveBeenCalledTimes(32);
     machine.setVideoPreset(LVIV_VIDEO_PRESET);
     machine.advancePixels(32);
-    expect(reads).toHaveBeenCalledTimes(32); // Preset replacement rebuilds the bus.
+    expect(reads).toHaveBeenCalledTimes(64);
+    reads.mockRestore();
+    machine.advanceFrame();
     const newReads = vi.spyOn(machine.bus, "readMemory");
     machine.advancePixels(32);
     expect(newReads).toHaveBeenCalledTimes(32);
@@ -173,6 +173,8 @@ it("restores full reads after a partial-slot failure until video rephasing", () 
   machine.advancePixels(8);
   expect(reads).toHaveBeenCalledTimes(40);
   machine.setVideoPreset(PENTAGON_VIDEO_PRESET);
+  reads.mockRestore();
+  machine.advanceFrame();
   const rephasedReads = vi.spyOn(machine.bus, "readMemory");
   machine.advancePixels(32);
   expect(rephasedReads).not.toHaveBeenCalled();

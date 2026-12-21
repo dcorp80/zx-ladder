@@ -4,31 +4,35 @@ import { TimedVideo } from "./video";
 import { LVIV_VIDEO_PRESET, PENTAGON_VIDEO_PRESET } from "./videoPresets";
 
 it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
-  "wires extended addresses from $id border signals",
+  "wires both address pairs from raw $id counters across the entire frame",
   (preset) => {
     const video = new TimedVideo(preset);
-    video.extendedMode = true;
-    for (let s = 0; s < video.pixelAddresses.length; s++) {
+    const extended = new TimedVideo(preset);
+    extended.extendedMode = true;
+    const bus = { readMemory: (address: number) => address };
+    const [start, end] = preset.hBorder;
+    for (let s = 0; s < video.vPositions.length; s++) {
       const h = video.hPositions[(s * 8) % preset.width];
       const v = video.vPositions[s];
-      const [start, end] = preset.hBorder;
       const hb = start < end ? h >= start && h < end : h >= start || h < end;
       const vb = v >= preset.vPaperEnd;
       const high = (hb ? 0 : 0x2000) | (vb ? 0x4000 : 0);
-      const reads: number[] = [];
-      video.cpuAccess();
-      const bus = {
-        readMemory: (a: number) => {
-          reads.push(a);
-          return 0;
-        },
-      };
+      // The unconnected V8 wraps the row after 256 scanlines.
+      const row = (v & 255) >>> 3;
+      const column = (h >>> 2) & 31;
+      const pixel =
+        (row >>> 3) * 2048 + (v & 7) * 256 + (row & 7) * 32 + column;
+      const attribute = 0x1800 + row * 32 + column;
       video.fetch(bus, s);
       video.fetch(bus, s);
-      expect(reads).toEqual([
-        (video.pixelAddresses[s] & 0x1fff) | high,
-        (video.attributeAddresses[s] & (vb ? 0x17ff : 0x1fff)) | high,
-      ]);
+      expect(video.pixelFetch).toBe(0x4000 | pixel);
+      expect(video.attributeFetch).toBe(0x4000 | attribute);
+      extended.fetch(bus, s);
+      extended.fetch(bus, s);
+      expect(extended.pixelFetch).toBe(high | pixel);
+      expect(extended.attributeFetch).toBe(
+        high | (vb ? attribute & ~0x800 : attribute),
+      );
     }
   },
 );
@@ -98,6 +102,31 @@ it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
       expect(video.masks[c] & 6).toBe(undelayed.masks[c] & 6);
   },
 );
+
+it("uses raw HB and VB for EFF7 even while the delayed border is still visible", () => {
+  const video = new TimedVideo({ ...PENTAGON_VIDEO_PRESET, borderShift: 2 });
+  const bus = { readMemory: (address: number) => address };
+  // H=128, V=0. HB just fell, but the display still has four border slots.
+  const first = 74 * 448 + 120;
+  expect(video.masks.slice(first, first + 8)).toEqual([1, 1, 1, 1, 0, 0, 0, 0]);
+  video.fetch(bus, first >>> 3);
+  expect(video.pixelFetch).toBe(0x4000);
+  video.extendedMode = true;
+  video.fetch(bus, first >>> 3);
+  expect(video.attributeFetch).toBe(0x3800);
+
+  // Same H at V=192. VB selects the companion page and gates only attribute A11.
+  const bottom = (first + 192 * 448) >>> 3;
+  video.fetch(bus, bottom);
+  video.fetch(bus, bottom);
+  expect(video.pixelFetch).toBe(0x7800);
+  expect(video.attributeFetch).toBe(0x7300);
+  video.extendedMode = false;
+  video.fetch(bus, bottom);
+  video.fetch(bus, bottom);
+  expect(video.pixelFetch).toBe(0x5800);
+  expect(video.attributeFetch).toBe(0x5b00);
+});
 
 it("fetches the intended Pentagon bytes at both horizontal joins", () => {
   const video = new TimedVideo(PENTAGON_VIDEO_PRESET);
@@ -228,7 +257,9 @@ it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
 
     machine.advancePixels(2);
     expect(machine.extendedMode).toBe(true);
-    expect(reads).toEqual([video.pixelAddresses[0]]);
+    const firstPixel = preset.id === "pentagon" ? 0x5ed1 : 0x5cc8;
+    const firstAttribute = preset.id === "pentagon" ? 0x5bd1 : 0x5bc8;
+    expect(reads).toEqual([firstPixel]);
     expect(video.pixelFetch).toBe(0xa1);
     expect(video.attributeFetch).toBe(0xb2);
     machine.advancePixels(1);
@@ -236,10 +267,7 @@ it.each([PENTAGON_VIDEO_PRESET, LVIV_VIDEO_PRESET])(
 
     machine.setExtendedMode(false);
     machine.advancePixels(1);
-    expect(reads).toEqual([
-      video.pixelAddresses[0],
-      video.attributeAddresses[0],
-    ]);
+    expect(reads).toEqual([firstPixel, firstAttribute]);
     expect(video.attributeFetch).toBe(0xc3);
   },
 );

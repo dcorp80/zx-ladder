@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.11.0 — 2026-12-21
+
+### Improved
+
+- Upgrade to `@dcorp80/z80cpu` 1.0.0 and sample its packed `outputPins` on
+  each CPU edge, preserving the Pentagon's early memory-write timing.
+- Derive bitmap and attribute addresses from the raster counters once per
+  eight pixels. Standard and 384×304 video share the same counters and
+  pick up changes to the screen bank and display mode between reads.
+- Clock FLASH at its raster edge outside the inner pixel loop.
+
+### Fixed
+
+- Route **Magic**, **Take snapshot** and snapshot **Run** through one NMI
+  detector. Ignore the discarded fetch and switch ROM only on the confirmed
+  opcode read at `0066h`. Snapshot operations preserve the guest stack.
+- Suppress memory and I/O requests during RESET and discard stale bus and
+  opcode-prefix state on release. Track interrupt mode from actual opcode
+  fetches, excluding HALT repeats and the discarded NMI fetch.
+- Recheck the bus after the extra Turbo edge so short requests are handled once.
+- Finish the current frame before applying a new video preset, including
+  when paused or stepping. The last selection wins.
+
 ## 0.10.0 — 2026-11-29
 
 ### Added

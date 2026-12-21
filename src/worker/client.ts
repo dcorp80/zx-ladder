@@ -166,6 +166,7 @@ export class WorkerMachine implements MachineLike {
   hasFrame = false;
   presentationVersion = 0;
   videoPreset: VideoPreset;
+  private requestedPreset?: VideoPreset;
   private borderSampleOffsetPreference: BorderSampleOffset;
   get borderSampleOffset(): BorderSampleOffset {
     return this.borderSampleOffsetPreference;
@@ -249,7 +250,18 @@ export class WorkerMachine implements MachineLike {
     this.dispose();
     this.options?.onError?.(error);
   }
+  private applyVideoPreset(state: MachineState): void {
+    if (!this.requestedPreset || state.videoPresetPending) return;
+    this.videoPreset = this.requestedPreset;
+    this.requestedPreset = undefined;
+    this.capture = undefined;
+    this.capturedPlanes = undefined;
+    this.masks = undefined;
+    this.hasFrame = false;
+    this.rgba = new Uint8ClampedArray(this.width * this.height * 4);
+  }
   private apply(state: MachineState): void {
+    this.applyVideoPreset(state);
     this.mouseAccessed = state.mouseAccessed ?? false;
     this.diskState = state.disk;
     this.diskStates = state.disks;
@@ -323,6 +335,8 @@ export class WorkerMachine implements MachineLike {
       return;
     }
     if (message.type === "frame") {
+      // A single step can cross the boundary and deliver a complete new frame.
+      if (message.epoch === this.epoch) this.applyVideoPreset(message.state);
       let presented = false;
       try {
         if (
@@ -458,13 +472,7 @@ export class WorkerMachine implements MachineLike {
   }
   setVideoPreset(preset: VideoPreset): void {
     this.epoch++;
-    this.videoPreset = preset;
-    this.capture = undefined;
-    this.capturedPlanes = undefined;
-    this.masks = undefined;
-    this.hasFrame = false;
-    this.cpuLoad = null;
-    this.rgba = new Uint8ClampedArray(this.width * this.height * 4);
+    this.requestedPreset = preset;
     this.fire({ type: "video", preset });
   }
   async setDosRom(bytes: Uint8Array | null): Promise<void> {

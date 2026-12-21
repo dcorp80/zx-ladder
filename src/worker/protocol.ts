@@ -86,6 +86,8 @@ export interface MachineState {
   running?: boolean;
   frameCount: number;
   framePosition: number;
+  /** Current epoch has requested a preset but the old raster is still active. */
+  videoPresetPending?: boolean;
   /** Slots since the previous emitted snapshot, including obsolete epochs. */
   tickDelta: number;
   counters: number[];

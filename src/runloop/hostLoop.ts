@@ -127,7 +127,7 @@ export function createHostLoop(
   options: HostLoopOptions = {},
 ): HostLoop {
   const pixelHz = positiveFinite(machine.timing.pixelHz, "timing.pixelHz");
-  const pixelsPerFrame = positiveFinite(
+  let pixelsPerFrame = positiveFinite(
     machine.timing.pixelsPerFrame,
     "timing.pixelsPerFrame",
   );
@@ -148,19 +148,15 @@ export function createHostLoop(
     options.maxDebtFrames ?? HOST_LOOP_MAX_DEBT_FRAMES,
     "maxDebtFrames",
   );
-  const maxDebtPixels = Math.max(
-    HOST_LOOP_MAX_CHUNK_PIXELS,
-    pixelsPerFrame * maxDebtFrames,
-  );
+  const maxDebtPixels = () =>
+    Math.max(HOST_LOOP_MAX_CHUNK_PIXELS, pixelsPerFrame * maxDebtFrames);
 
   // The chunk cap only bounds retained debt.  The normal limiter below uses
   // fresh host-clock samples and the work budget; tying this cap to the
   // budget would incorrectly limit a 60 Hz callback to roughly half of its
   // elapsed pixel time on a fast host.
-  const maxChunksPerCallback = Math.max(
-    1,
-    Math.ceil(maxDebtPixels / HOST_LOOP_MAX_CHUNK_PIXELS),
-  );
+  const maxChunksPerCallback = () =>
+    Math.max(1, Math.ceil(maxDebtPixels() / HOST_LOOP_MAX_CHUNK_PIXELS));
 
   let freeRun = options.freeRun?.() ?? false;
   let running = false;
@@ -172,7 +168,6 @@ export function createHostLoop(
   let pendingHandle: HostFrameHandle | undefined;
   let pendingToken: number | undefined;
   let nextToken = 0;
-  const frameMs = (pixelsPerFrame * 1000) / pixelHz;
   let frameDeadline: number | undefined;
   let frameReady = false;
   let pacedPosition = machine.framePosition ?? 0;
@@ -250,7 +245,7 @@ export function createHostLoop(
       (freeRun
         ? (options.workBudgetMs ?? FREE_RUN_WORK_BUDGET_MS)
         : workBudgetMs);
-    const chunkLimit = freeRun ? FREE_RUN_MAX_CHUNKS : maxChunksPerCallback;
+    const chunkLimit = freeRun ? FREE_RUN_MAX_CHUNKS : maxChunksPerCallback();
 
     while (
       running &&
@@ -294,6 +289,9 @@ export function createHostLoop(
     pendingToken = undefined;
     pendingHandle = undefined;
 
+    // A queued preset takes effect at wrap. Both presets share the pixel
+    // clock, but the next frame and the catch-up budget may be shorter.
+    pixelsPerFrame = machine.timing.pixelsPerFrame;
     const callbackTime = readTime(timestamp);
     const nextFreeRun = options.freeRun?.() ?? false;
     if (nextFreeRun !== freeRun) {
@@ -311,7 +309,7 @@ export function createHostLoop(
       previousHostTime = callbackTime;
       if (!freeRun && elapsed > 0) {
         pixelDebt = Math.min(
-          maxDebtPixels,
+          maxDebtPixels(),
           pixelDebt + (elapsed * pixelHz) / 1000,
         );
       }
@@ -333,6 +331,7 @@ export function createHostLoop(
         return;
       }
       if (paced) {
+        const frameMs = (machine.timing.pixelsPerFrame * 1000) / pixelHz;
         frameReady = false;
         frameDeadline = Math.max(
           (frameDeadline ?? callbackTime) + frameMs,

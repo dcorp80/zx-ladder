@@ -1,4 +1,4 @@
-import { StepId, type Z80Cpu } from "@dcorp80/z80cpu";
+import type { Z80Cpu } from "@dcorp80/z80cpu";
 import type { Device } from "../machine/devices";
 import {
   DOS_RETURN,
@@ -36,20 +36,15 @@ export class ServiceDevice implements Device {
     {
       firstPage: 0,
       lastPage: 0x3f,
-      read: (address: number, opcode: boolean, cpu: Z80Cpu) => {
-        const byte = this.readRom(address, opcode, cpu);
-        if (opcode && this.disk.waitingForMagicFetch && this.end < 0)
-          this.disk.signalMagic(cpu);
-        return byte;
-      },
+      read: (address: number, opcode: boolean, cpu: Z80Cpu) =>
+        this.readRom(address, opcode, cpu),
     },
     {
       firstPage: 0x40,
       lastPage: 0xff,
       opcodeOnly: true,
-      read: (_address: number, _opcode: boolean, cpu: Z80Cpu) => {
+      read: () => {
         if (this.end >= 0) this.suspend();
-        else if (this.disk.waitingForMagicFetch) this.disk.signalMagic(cpu);
         return undefined;
       },
     },
@@ -68,23 +63,11 @@ export class ServiceDevice implements Device {
     );
   }
 
-  // A flash trap can start on the very next M1. Let its real RET finish
-  // before the Magic handler saves a PC or registers from inside slot 3.
-  get mayEnterServiceRoutine(): boolean {
-    return this.end >= 0 || this.tapes.loader.blockCount > 0;
-  }
-
   private readRom(
     address: number,
     opcode: boolean,
     cpu: Z80Cpu,
   ): number | undefined {
-    // NMI performs a throwaway M1 at the interrupted PC. RETN refetches that
-    // same address, so this cycle must neither enter nor advance a service.
-    if (opcode && cpu.nextStep === StepId.NMI_M1_T2_0) {
-      this.suspend();
-      return undefined;
-    }
     if (this.end >= 0) {
       if (this.tapeReturn && !this.tapeReturn.returnPending) this.leave();
       else if (
@@ -167,7 +150,7 @@ export class ServiceDevice implements Device {
     this.leave();
     return byte;
   }
-  private suspend(): void {
+  suspend(): void {
     if (this.paging.cpuRomSlot === ExtensionRom.Service)
       this.paging.selectCpuRom();
   }

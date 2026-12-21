@@ -274,13 +274,14 @@ it.each([
   "uses the last consumed raw sample when switching $from.id to $to.id",
   ({ from, to, expected }) => {
     const m = machine(from);
+    m.advancePixels(from.pixelsPerFrame - 1);
+    m.setVideoPreset(to);
     m.border.color = 3;
     m.advancePixels(1);
+    expect(m.videoPreset).toBe(to);
     m.border.color = 5;
-    m.setVideoPreset(to);
-    expect(m.framePosition).toBe(1);
     m.advanceFrame();
-    expect(Array.from(m.video.completed.border).slice(1, 4)).toEqual(expected);
+    expect(Array.from(m.video.completed.border).slice(0, 3)).toEqual(expected);
   },
 );
 

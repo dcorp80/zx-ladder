@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { scriptedBus } from "../test/scriptedBus";
 import { createMachine, type Machine } from "./machine";
 
 function fixture(program: number[], cpu7 = false, expanded = false) {
@@ -136,11 +137,11 @@ it("preserves writes across turbo changes and execution chunk boundaries", () =>
 
 it("services a final-edge strobe in the next frame and never replays it", () => {
   const { machine, writes } = fixture([]);
-  machine.cpu.clockEdge = () => {};
+  const bus = scriptedBus(machine.cpu);
   machine.advancePixels(machine.videoPreset.pixelsPerFrame - 1);
-  Object.assign(machine.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
+
   machine.cpu.clockEdge = () => {
-    Object.assign(machine.cpu.bus, {
+    Object.assign(bus, {
       nWR: 0,
       nIORQ: 0,
       addr: 0x17fe,
@@ -163,11 +164,12 @@ it.each([0, 1])(
   "services turbo I/O after its early edge or at the next slot head (write edge=%s)",
   (writeEdge) => {
     const { machine, writes } = fixture([], true);
-    Object.assign(machine.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
+    const bus = scriptedBus(machine.cpu);
+
     let edge = 0;
     machine.cpu.clockEdge = () => {
       if (edge++ === writeEdge)
-        Object.assign(machine.cpu.bus, {
+        Object.assign(bus, {
           nWR: 0,
           nIORQ: 0,
           addr: 0xfe,
@@ -190,9 +192,10 @@ it.each([
   { name: "undefined IORQ", pins: { nIORQ: undefined } },
 ] as const)("ignores $name on a falling write strobe", ({ pins }) => {
   const { machine, writes } = fixture([]);
-  Object.assign(machine.cpu.bus, { nWR: 1, nIORQ: 1, nM1: 1 });
+  const bus = scriptedBus(machine.cpu);
+
   machine.cpu.clockEdge = () => {
-    Object.assign(machine.cpu.bus, {
+    Object.assign(bus, {
       nWR: 0,
       nIORQ: 0,
       addr: 0xfe,
@@ -208,7 +211,8 @@ it.each([undefined, 0] as const)(
   "does not dispatch IORQ %s-to-low as a new assertion",
   (iorq) => {
     const { machine, writes } = fixture([]);
-    Object.assign(machine.cpu.bus, {
+    const bus = scriptedBus(machine.cpu);
+    Object.assign(bus, {
       nIORQ: iorq,
       nWR: 1,
       nM1: 1,
@@ -216,8 +220,8 @@ it.each([undefined, 0] as const)(
       data: 7,
     });
     machine.cpu.clockEdge = () => {
-      machine.cpu.bus.nIORQ = 0;
-      machine.cpu.bus.nWR = 0;
+      bus.nIORQ = 0;
+      bus.nWR = 0;
     };
     machine.advancePixels(10);
     expect(writes).toHaveLength(0);
@@ -227,8 +231,9 @@ it.each([undefined, 0] as const)(
 it("suppresses strobes through a held reset and the final stretched reset edge", () => {
   const { machine, writes } = fixture([]);
   let edge = 0;
+  const bus = scriptedBus(machine.cpu);
   machine.cpu.clockEdge = () => {
-    Object.assign(machine.cpu.bus, {
+    Object.assign(bus, {
       nWR: edge++ % 2 === 0 ? 1 : 0,
       nIORQ: edge % 2 === 1 ? 1 : 0,
       nM1: 1,

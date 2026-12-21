@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import type { TimedVideo } from "../devices/video";
+import { scriptedBus } from "../test/scriptedBus";
 import { createMachine } from "./machine";
 
 it.each([
@@ -37,8 +38,8 @@ it("applies slot-head screen paging before the video memory access", () => {
   const machine = createMachine({ rom: new Uint8Array(32768) });
   machine.memory.ramPages[5].fill(0x11);
   machine.memory.ramPages[7].fill(0x77);
-  machine.cpu.clockEdge = () => {};
-  Object.assign(machine.cpu.bus, {
+  const bus = scriptedBus(machine.cpu);
+  Object.assign(bus, {
     nIORQ: 0,
     nM1: 1,
     nWR: 0,
@@ -54,10 +55,8 @@ it.each([false, true])(
   "latches an interrupt vector once and retains it through WAIT (turbo=%s)",
   (cpu7) => {
     const rom = new Uint8Array(16384);
-    rom.set([0xfb, 0x76]); // EI; HALT
+    rom.set([0xed, 0x5e, 0xfb, 0x76]); // IM 2; EI; HALT
     const machine = createMachine({ rom, cpu7 });
-    machine.cpu.ctl.imFa = 1;
-    machine.cpu.ctl.imFb = 1;
     let data = machine.cpu.bus.data;
     let acknowledgeWrites = 0;
     Object.defineProperty(machine.cpu.bus, "data", {
@@ -91,3 +90,67 @@ it.each([false, true])(
     expect(acknowledgeWrites).toBe(1);
   },
 );
+
+it.each([false, true])(
+  "writes once at MREQ before WR even through WAIT (turbo=%s)",
+  (cpu7) => {
+    const rom = new Uint8Array(16384);
+    rom.set([0x3e, 42, 0x32, 0, 0x80, 0x76]);
+    const strobes: number[] = [];
+    const m = createMachine({
+      rom,
+      cpu7,
+      devices: [
+        {
+          id: "write-observer",
+          memoryInterceptors: [
+            {
+              start: 0x8000,
+              end: 0x8000,
+              write: () => {
+                strobes.push(m.cpu.bus.outputPins);
+                m.cpu.bus.nWAIT = 0;
+                return false;
+              },
+            },
+          ],
+        },
+      ],
+    });
+    for (let i = 0; i < 100 && !strobes.length; i++) m.advancePixels(1);
+    expect(strobes).toEqual([0x02]); // MREQ alone
+    expect(m.memory.read(0x8000)).toBe(42);
+    m.advancePixels(40);
+    expect(m.cpu.bus.outputPins).toBe(0x0a); // MREQ + WR
+    m.cpu.bus.nWAIT = 1;
+    m.advancePixels(50);
+    expect(strobes).toEqual([0x02]);
+  },
+);
+
+it("requires a driven inactive MREQ between floating, refresh and memory requests", () => {
+  const m = createMachine({ rom: new Uint8Array(16384) });
+  const b = scriptedBus(m.cpu);
+  Object.assign(b, {
+    addr: 0x8000,
+    data: 42,
+    nMREQ: undefined,
+    nRD: undefined,
+  });
+  m.advancePixels(1);
+  Object.assign(b, { nMREQ: 0, nRD: 1 });
+  m.advancePixels(1);
+  expect(m.memory.read(0x8000)).toBe(255);
+  b.nMREQ = 1;
+  m.advancePixels(1);
+  b.nMREQ = b.nRFSH = 0;
+  m.advancePixels(1);
+  b.nRFSH = 1;
+  m.advancePixels(1);
+  expect(m.memory.read(0x8000)).toBe(255);
+  b.nMREQ = 1;
+  m.advancePixels(1);
+  b.nMREQ = 0;
+  m.advancePixels(1);
+  expect(m.memory.read(0x8000)).toBe(42);
+});

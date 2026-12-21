@@ -12,13 +12,13 @@ it.each([false, true])(
     const m = createMachine({ rom, cpu7 });
     m.advancePixels(0);
     expect(m.counters[Counter.cpuEdges]).toBe(0);
-    expect(m.cpu.seq.phase).toBe(true); // Next core edge is rising.
+    expect(m.cpu.ctl.phase).toBe(false); // Next core edge is rising.
     m.advancePixels(1);
     expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 2 : 1);
-    expect(m.cpu.seq.phase).toBe(cpu7); // Normal: rise. Turbo: rise, fall.
+    expect(m.cpu.ctl.phase).toBe(!cpu7); // Normal: rise. Turbo: rise, fall.
     m.advancePixels(1);
     expect(m.counters[Counter.cpuEdges]).toBe(cpu7 ? 4 : 2);
-    expect(m.cpu.seq.phase).toBe(true); // Both end slot 1 on a falling edge.
+    expect(m.cpu.ctl.phase).toBe(false); // Both end slot 1 on a falling edge.
     let writes = 0;
     m.border.setSink((batch) => {
       writes += batch.count;

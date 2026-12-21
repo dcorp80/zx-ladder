@@ -6,7 +6,6 @@ import {
   copyCompactCapture,
 } from "../devices/compactCapture";
 import { KEY_ROWS } from "../devices/keyboard";
-import type { VideoPreset } from "../devices/videoPresets";
 import type { TapeState } from "../files/tape";
 import { createMachine, type Machine } from "../machine/machine";
 import { createHostLoop, type HostLoop } from "../runloop/hostLoop";
@@ -25,24 +24,11 @@ export class WorkerEngine {
   private freeRun = false;
   private border = true;
   private rawFrames = false;
-  private pendingPreset?: VideoPreset;
   private pendingExtended?: boolean;
-  private applyVideoChanges(): void {
-    const m = this.machine;
-    if (!m) return;
-    if (this.pendingPreset) {
-      m.setVideoPreset(this.pendingPreset);
-      this.pendingPreset = undefined;
-      this.lastFrame = -1;
-      this.dirty = true;
-      if (this.frameBuffer)
-        this.frameBuffer = new Uint8ClampedArray(this.frameBytes());
-    }
-    if (this.pendingExtended !== undefined) {
-      m.setExtendedMode(this.pendingExtended);
-      this.pendingExtended = undefined;
-    }
-    this.makeLoop();
+  private applyExtendedMode(): void {
+    if (this.pendingExtended === undefined) return;
+    this.machine?.setExtendedMode(this.pendingExtended);
+    this.pendingExtended = undefined;
   }
 
   private frameBytes(): number {
@@ -89,6 +75,7 @@ export class WorkerEngine {
       running: this.running,
       frameCount: m.frameCount,
       framePosition: m.framePosition,
+      videoPresetPending: m.videoPresetPending,
       tickDelta: m.takeElapsedTicks(),
       counters: Array.from(m.counters),
       pc: m.cpu.regs.pc,
@@ -112,6 +99,7 @@ export class WorkerEngine {
     this.lastUpdate = now;
     const state = this.state();
     if (
+      !m.videoPresetPending &&
       m.hasFrame &&
       this.frameBuffer &&
       (this.dirty || m.frameCount !== this.lastFrame)
@@ -126,7 +114,12 @@ export class WorkerEngine {
           );
         bytes = bytes.subarray(0, length);
         copyCompactCapture(capture, bytes);
-      } else bytes.set(m.renderFrame(this.border));
+      } else {
+        // The preset may have switched while this buffer was waiting.
+        if (bytes.length !== this.frameBytes())
+          bytes = new Uint8ClampedArray(this.frameBytes());
+        bytes.set(m.renderFrame(this.border));
+      }
       this.frameBuffer = undefined;
       this.lastFrame = m.frameCount;
       this.dirty = false;
@@ -148,20 +141,20 @@ export class WorkerEngine {
     if (!this.machine) throw new Error("Worker machine is not initialized");
     const m = this.machine;
     const drive = {
-      timing: m.timing,
+      get timing() {
+        return m.timing;
+      },
       get framePosition() {
         return m.framePosition;
       },
       advancePixels: (count: number) => {
-        const pending =
-          this.pendingPreset !== undefined ||
-          this.pendingExtended !== undefined;
+        const pending = this.pendingExtended !== undefined;
         const result = m.advancePixels(
           pending
             ? Math.min(count, m.timing.pixelsPerFrame - m.framePosition)
             : count,
         );
-        if (pending && m.framePosition === 0) this.applyVideoChanges();
+        if (pending && m.framePosition === 0) this.applyExtendedMode();
         return result;
       },
     };
@@ -266,7 +259,6 @@ export class WorkerEngine {
     if (epoch !== this.epoch) this.machine?.flushSound();
     this.epoch = epoch;
     if (c.type === "init") {
-      this.pendingPreset = undefined;
       this.pendingExtended = undefined;
       this.rawFrames = c.rawFrames ?? false;
       this.machine = createMachine({
@@ -304,32 +296,17 @@ export class WorkerEngine {
           this.running = c.value;
           if (c.value && this.visible) this.loop?.start();
           else this.loop?.pause();
-          if (
-            !c.value &&
-            (this.pendingPreset || this.pendingExtended !== undefined)
-          )
-            this.applyVideoChanges();
+          if (!c.value) this.applyExtendedMode();
           break;
         case "step":
           this.running = false;
           this.loop?.pause();
-          if (this.pendingPreset || this.pendingExtended !== undefined)
-            this.applyVideoChanges();
+          this.applyExtendedMode();
           if (c.pixels === undefined) m.advanceFrame();
           else m.advancePixels(c.pixels);
           break;
         case "video":
-          if (this.running && m.framePosition !== 0) {
-            this.pendingPreset = c.preset;
-            break;
-          }
-          this.pendingPreset = undefined;
           m.setVideoPreset(c.preset);
-          this.dirty = true;
-          this.lastFrame = -1;
-          if (this.frameBuffer)
-            this.frameBuffer = new Uint8ClampedArray(this.frameBytes());
-          this.makeLoop();
           break;
         case "borderSampleOffset":
           m.setBorderSampleOffset(c.value);
@@ -412,7 +389,9 @@ export class WorkerEngine {
           m.setDosRom(c.bytes);
           break;
         case "snapshotTake": {
+          const preset = m.videoPreset;
           const image = m.takeSnapshot();
+          if (m.videoPreset !== preset) this.update(true);
           this.send({ type: "reply", id, state: this.state(), image });
           return;
         }

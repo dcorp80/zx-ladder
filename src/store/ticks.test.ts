@@ -34,7 +34,9 @@ it("accumulates actual slots across chunks, presets and reset, clearing only on 
     store.refresh();
     expect(store.status().ticks).toBe(448 * 320 + 59);
     store.stepFrame();
-    expect(store.status().ticks).toBe(448 * 320 + 448 * 312);
+    expect(store.status().ticks).toBe(2 * 448 * 320);
+    store.stepFrame();
+    expect(store.status().ticks).toBe(2 * 448 * 320 + 448 * 312);
     store.coldBoot();
     expect(store.status().ticks).toBe(0);
   } finally {

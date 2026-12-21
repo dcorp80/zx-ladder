@@ -1,4 +1,4 @@
-import { StepId, type Z80Cpu } from "@dcorp80/z80cpu";
+import type { Z80Cpu } from "@dcorp80/z80cpu";
 import {
   blankSnapshot,
   type Snapshot,
@@ -6,6 +6,7 @@ import {
 } from "../files/snapshot";
 import type { Machine } from "../machine/machine";
 import { ExtensionRom } from "./memory";
+import { NMI_VECTOR, type NmiTarget } from "./nmi";
 
 /** Tracks only decoded M1 bytes. The indexed CB displacement/opcode use data reads. */
 export class InterruptModeLatch {
@@ -42,8 +43,7 @@ export class InterruptModeLatch {
   }
 }
 
-const ENTRY = 0x66,
-  RESTORE = 0x200,
+const RESTORE = 0x200,
   STACK = 0x3800;
 const lo = (w: number) => w & 255,
   hi = (w: number) => w >>> 8;
@@ -127,11 +127,11 @@ function restoreCode(s: Snapshot) {
 
 export type CpuMemoryBus = Pick<
   Machine["bus"],
-  "readCpuMemory" | "writeMemory"
+  "readCpuMemory" | "readDiscardedM1" | "writeMemory"
 >;
 
 /** Installed only for the synchronous snapshot transaction. Regular memory writes bypass it. */
-export class SnapshotTransaction implements CpuMemoryBus {
+export class SnapshotTransaction implements CpuMemoryBus, NmiTarget {
   private phase:
     | "waiting"
     | "signaled"
@@ -171,21 +171,27 @@ export class SnapshotTransaction implements CpuMemoryBus {
   }
   execute() {
     const m = this.m;
-    if (m.cpu.bus.nRESET === 0 || m.disk.magicPending)
+    if (m.cpu.bus.nRESET === 0 || !m.nmi.request(this))
       throw Error("Reset or Magic is active.");
-    if (!this.loading && m.disk.dosEnabled)
-      throw Error("Exit TR-DOS to take a snapshot.");
-    for (let slots = 0; slots < 2 * m.videoPreset.pixelsPerFrame; slots++) {
-      m.advancePixels(
-        1,
-        this,
-        this.phase !== "waiting" && this.phase !== "signaled",
-      );
-      if (this.phase === "done") return this.image;
-      if (this.phase === "rejected")
+    try {
+      if (!this.loading && m.disk.dosEnabled)
         throw Error("Exit TR-DOS to take a snapshot.");
+      for (let slots = 0; slots < 2 * m.videoPreset.pixelsPerFrame; slots++) {
+        m.advancePixels(
+          1,
+          this,
+          this.phase !== "waiting" && this.phase !== "signaled",
+        );
+        if (this.phase === "done") return this.image;
+        if (this.phase === "rejected")
+          throw Error("Exit TR-DOS to take a snapshot.");
+      }
+      throw Error(
+        "Snapshot service did not reach a guest instruction boundary.",
+      );
+    } finally {
+      m.nmi.cancel(this);
     }
-    throw Error("Snapshot service did not reach a guest instruction boundary.");
   }
   private installRestore() {
     const s = this.image,
@@ -238,51 +244,32 @@ export class SnapshotTransaction implements CpuMemoryBus {
     };
     this.installRestore();
   }
+  onNmiPulse(halted: boolean): void {
+    this.halted = halted;
+    this.phase = "signaled";
+  }
+  onNmiVector(selected: boolean): void {
+    if (!selected || this.phase !== "push" || this.pushes !== 2)
+      throw Error("Snapshot NMI vector or stack frame missing.");
+    this.m.memory.selectCpuRom(ExtensionRom.Service);
+    this.phase = "firmware";
+    if (this.loading) {
+      this.installRestore();
+      this.rom.splice(NMI_VECTOR, 3, 0xc3, lo(RESTORE), hi(RESTORE));
+    } else
+      captureCode.forEach((b, i) => {
+        this.rom[NMI_VECTOR + i] = b;
+      });
+  }
   readCpuMemory(address: number, opcode: boolean, cpu: Z80Cpu): number {
     const m = this.m;
     if (this.phase === "waiting") {
       const byte = m.bus.readCpuMemory(address, opcode, cpu);
       if (!this.loading && m.disk.dosEnabled) {
         this.phase = "rejected";
-        return byte;
-      }
-      // Avoid sampling an EI/DI or a prefix chain halfway through execution.
-      if (
-        opcode &&
-        cpu.nextStep === StepId.M1_T2_0 &&
-        !m.service.routineActive &&
-        (cpu.bus.nHALT === 0 || m.interruptMode.canSignalAfter(byte))
-      ) {
-        this.halted = cpu.bus.nHALT === 0 || m.interruptMode.decodesHalt(byte);
-        this.phase = "signaled";
-        cpu.nmi();
+        m.nmi.cancel(this);
       }
       return byte;
-    }
-    if (
-      this.phase === "signaled" &&
-      opcode &&
-      cpu.nextStep === StepId.NMI_M1_T2_0
-    ) {
-      this.phase = "push";
-      this.imageAtEntry();
-      return m.memory.read(address);
-    }
-    if (
-      this.phase === "push" &&
-      this.pushes === 2 &&
-      opcode &&
-      address === ENTRY
-    ) {
-      m.memory.selectCpuRom(ExtensionRom.Service);
-      this.phase = "firmware";
-      if (this.loading) {
-        this.installRestore();
-        this.rom.splice(ENTRY, 3, 0xc3, lo(RESTORE), hi(RESTORE));
-      } else
-        captureCode.forEach((b, i) => {
-          this.rom[ENTRY + i] = b;
-        });
     }
     if (this.phase === "firmware") {
       if (!this.loading && address === RESTORE && opcode) this.captured();
@@ -306,6 +293,11 @@ export class SnapshotTransaction implements CpuMemoryBus {
       this.phase = "done";
     } else if (this.phase === "halt" && opcode) this.phase = "done";
     return m.bus.readCpuMemory(address, opcode, cpu);
+  }
+  readDiscardedM1(address: number): number {
+    this.phase = "push";
+    this.imageAtEntry();
+    return this.m.memory.read(address);
   }
   private imageAtEntry() {
     if (!this.loading) {

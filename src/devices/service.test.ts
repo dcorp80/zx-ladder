@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { StepId } from "@dcorp80/z80cpu";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createMachine } from "../machine/machine";
 import {
   DOS_RETURN,
@@ -86,7 +86,7 @@ it.each([false, true])(
     )
       m.advancePixels(1);
     expect(m.memory.cpuRomSlot).toBe(ExtensionRom.Service);
-    m.cpu.nmi();
+    m.signalNmi();
     m.advancePixels(1500);
     expect(m.memory.read(0x9100)).toBe(0x5a);
     expect(m.memory.read(0x8002)).toBe(3);
@@ -179,3 +179,36 @@ it("releases slot 3 before the IM 2 vector is read from Spectrum ROM", () => {
   expect(m.cpu.bus.nHALT).toBe(0);
   expect(m.memory.cpuRomSlot).toBe(0);
 });
+
+it.each([false, true])(
+  "waits for the last prefix, ignores the discarded ED and pages on vector RD (turbo=%s)",
+  (cpu7) => {
+    const rom = new Uint8Array(16384);
+    // Repeated index prefixes before IM 2. The ED at the return PC never executes.
+    rom.set([0xdd, 0xfd, 0xed, 0x5e, 0xed, 0x56]);
+    const dos = new Uint8Array(16384);
+    dos.set([0x56, 0x76], 0x66);
+    const m = createMachine({ rom, cpu7 });
+    m.setDosRom(dos);
+    const pulse = vi.spyOn(m.cpu, "nmi");
+    const select = vi.spyOn(m.nmi, "latchAddress");
+    const edge = m.cpu.clockEdge;
+    const levels: boolean[] = [];
+    m.cpu.clockEdge = () => {
+      const b = m.cpu.bus;
+      if (b.addr === 0x66 && !b.nM1) levels.push(m.disk.dosEnabled);
+      edge();
+    };
+    m.pressDiskMagic();
+    for (let i = 0; i < 100 && !pulse.mock.calls.length; i++)
+      m.advancePixels(1);
+    expect(pulse).toHaveBeenCalledTimes(1);
+    expect(m.cpu.bus.addr).toBe(3);
+    m.advancePixels(150);
+    expect(select).toHaveBeenCalledWith(0x66);
+    expect(levels.slice(0, 2)).toEqual([false, true]);
+    expect(m.disk.magicPending).toBe(false);
+    expect(m.cpu.snapshot().im).toBe(2);
+    expect(m.interruptMode.opcode).toBe(0x5e);
+  },
+);
