@@ -27,6 +27,38 @@ it("keeps the DOS page mapped across controller reset and restores the latest Sp
   expect(memory.read(0)).toBe(0x11);
 });
 
+it("tracks sector writes independently of the current TR-DOS directory", () => {
+  const disk = new BetaDisk();
+  const image = diskFixture();
+  disk.mount(image, "one", "one.trd");
+  function writeSector(sector: number, data = new Uint8Array(256)) {
+    disk.write(0xff, sector < 16 ? 0x14 : 0x04);
+    disk.write(0x5f, (sector % 16) + 1);
+    disk.write(0x1f, 0xa0);
+    for (const byte of data) disk.write(0x7f, byte);
+  }
+  writeSector(10);
+  writeSector(17);
+  expect(disk.dirty).toBe(true);
+  expect(disk.state.catalog[0].modified).toBeFalsy();
+  // Allocate the previously free sector to a second file.
+  const directory = image.slice(0, 256);
+  directory.copyWithin(16, 0, 16);
+  directory[16 + 8] = 67; // CODE
+  directory[16 + 14] = 1;
+  writeSector(0, directory);
+  const modified = () =>
+    disk.state.catalog.filter((f) => f.modified).map((f) => f.index);
+  expect(modified()).toEqual([1]);
+  writeSector(16);
+  disk.reset();
+  disk.exportImage(false);
+  expect(modified()).toEqual([0, 1]);
+  disk.exportImage(true);
+  expect(modified()).toEqual([]);
+  expect(disk.dirty).toBe(false);
+});
+
 it("reads and writes sectors, side selection, errors and an empty drive B", () => {
   const d = new BetaDisk(),
     original = diskFixture();

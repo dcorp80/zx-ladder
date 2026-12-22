@@ -770,7 +770,9 @@ it("keeps Free run on the direct compact transfer path", () => {
   try {
     h.send({ type: "freeRun", value: true }, 1);
     h.send({ type: "run", value: true }, 1);
-    vi.advanceTimersByTime(8);
+    // The timer count per frame depends on the execution chunk size.
+    for (let i = 0; i < 64 && !h.messages.some((m) => m.type === "frame"); i++)
+      vi.advanceTimersToNextTimer();
     expect(
       h.messages.some((m) => m.type === "prepare" || m.type === "present"),
     ).toBe(false);

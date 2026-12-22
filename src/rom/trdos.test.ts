@@ -343,6 +343,8 @@ it.each([5, 6])(
       expect(m.disk.image[0x1200]).toBe(91);
       expect(m.disk.image[0x1100]).toBe(0);
       expect(m.disk.dirty).toBe(true);
+      expect(m.disk.state.writtenSectors?.[18]).toBe(1);
+      expect(m.disk.state.catalog[0].modified).toBeFalsy();
     }
   },
 );

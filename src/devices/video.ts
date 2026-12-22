@@ -1,4 +1,3 @@
-import type { VideoPreset } from "../devices/videoPresets";
 import { Counter } from "../machine/counters";
 import type { ClockHook, Device, DeviceBus, IoClaim } from "../machine/devices";
 import {
@@ -8,6 +7,7 @@ import {
 } from "./captureEvents";
 import { renderCapturedFrame } from "./frameRenderer";
 import { BLANK, BORDER, createRasterSignals, SYNC } from "./rasterSignals";
+import type { VideoPreset } from "./videoPresets";
 
 export function captureAttribute(
   attribute: number,
@@ -48,7 +48,11 @@ export interface RasterVideo extends Device {
   readonly completed: CapturePlanes;
   readonly rawCompleted?: CapturePlanes;
   readonly hasFrame: boolean;
-  fetch(bus: Pick<DeviceBus, "readMemory">, symbolIndex: number): void;
+  fetch(
+    bus: Pick<DeviceBus, "readMemory">,
+    symbolIndex: number,
+    pixel?: boolean,
+  ): void;
   cpuAccess(): void;
   captureBorder(position: number, latch: number): void;
   captureBorderSpan(start: number, end: number, latch: number): void;
@@ -143,8 +147,9 @@ export class TimedVideo implements RasterVideo {
 
   constructor(
     readonly preset: VideoPreset,
-    options: { flashPostprocessing?: boolean } = {},
+    options: { flashPostprocessing?: boolean; eff7?: boolean } = {},
   ) {
+    if (options.eff7 === false) this.io = [];
     const { width, pixelsPerFrame } = preset;
     const symbols = pixelsPerFrame / 8;
     const signals = createRasterSignals(preset);
@@ -155,16 +160,23 @@ export class TimedVideo implements RasterVideo {
     this.vertical = signals.vertical;
     this.masks = signals.masks;
     this.allReadGroups = new Uint8Array(symbols).fill(1);
-    this.normalReadGroups = new Uint8Array(symbols);
-    this.extendedReadGroups = new Uint8Array(symbols);
-    for (let group = 0; group < symbols; group++) {
-      // Capture runs before this group's fetches. Its latches are consumed by
-      // the following symbol; combined border is delayed by those eight slots.
-      const next = ((group + 1) % symbols) * 8;
-      for (let bit = 0; bit < 8; bit++) {
-        const mask = this.masks[next + bit];
-        if (mask === 0) this.normalReadGroups[group] = 1;
-        if ((mask & (BLANK | SYNC)) === 0) this.extendedReadGroups[group] = 1;
+    if (options.eff7 === false) {
+      // Lviv schedules its own paper fetches. Both modes can share the
+      // unconditional table without scanning the raster for eligible reads.
+      this.normalReadGroups = this.allReadGroups;
+      this.extendedReadGroups = this.allReadGroups;
+    } else {
+      this.normalReadGroups = new Uint8Array(symbols);
+      this.extendedReadGroups = new Uint8Array(symbols);
+      for (let group = 0; group < symbols; group++) {
+        // Capture runs before this group's fetches. Its latches are consumed by
+        // the following symbol; combined border is delayed by those eight slots.
+        const next = ((group + 1) % symbols) * 8;
+        for (let bit = 0; bit < 8; bit++) {
+          const mask = this.masks[next + bit];
+          if (mask === 0) this.normalReadGroups[group] = 1;
+          if ((mask & (BLANK | SYNC)) === 0) this.extendedReadGroups[group] = 1;
+        }
       }
     }
     this.activeReadGroups = this.allReadGroups;
@@ -259,24 +271,28 @@ export class TimedVideo implements RasterVideo {
   private readVideo(
     bus: Pick<DeviceBus, "readMemory">,
     symbolIndex: number,
+    pixel: boolean,
   ): void {
     // The first free slot can be anywhere in the group. Reuse the addresses
     // across its eight slots, but sample live RAM on every granted read.
     if (symbolIndex !== this.addressSymbol) this.updateAddresses(symbolIndex);
-    const pixel = this.nextFetchIsPixel;
     const value = bus.readMemory(pixel ? this.pixelAddr : this.attributeAddr);
     if (pixel) this.pixelFetch = value;
     else this.attributeFetch = value;
   }
-  fetch(bus: Pick<DeviceBus, "readMemory">, symbolIndex: number): void {
-    this.readVideo(bus, symbolIndex);
-    this.nextFetchIsPixel = !this.nextFetchIsPixel;
+  fetch(
+    bus: Pick<DeviceBus, "readMemory">,
+    symbolIndex: number,
+    pixel = this.nextFetchIsPixel,
+  ): void {
+    this.readVideo(bus, symbolIndex, pixel);
+    this.nextFetchIsPixel = !pixel;
   }
   private fetchVisible(
     bus: Pick<DeviceBus, "readMemory">,
     symbolIndex: number,
   ): void {
-    if (this.readGroup) this.readVideo(bus, symbolIndex);
+    if (this.readGroup) this.readVideo(bus, symbolIndex, this.nextFetchIsPixel);
     this.nextFetchIsPixel = !this.nextFetchIsPixel;
   }
   cpuAccess(): void {

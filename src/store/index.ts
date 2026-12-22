@@ -1,5 +1,6 @@
 import {
   type Accessor,
+  batch,
   createContext,
   createEffect,
   createRoot,
@@ -9,7 +10,7 @@ import {
 } from "solid-js";
 import type { AyStereo, SoundSettings, StereoSink } from "../audio/mixer";
 import { SoundOutput } from "../audio/output";
-import type { DiskDrive, DiskState } from "../devices/betaDisk";
+import type { DiskDrive, DiskMetadata, DiskState } from "../devices/betaDisk";
 import type { KempstonInput } from "../devices/kempston";
 import type { KeyboardDevice } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
@@ -36,7 +37,11 @@ import type { TapeState } from "../files/tape";
 import { trdBoot } from "../files/trd";
 import { KempstonController } from "../input/kempstonInput";
 import { isKeyboardLayout, KEYBOARD_PROFILE_ID } from "../input/keyboardLayout";
-import type { RasterTiming } from "../machine/config";
+import {
+  type MachineModel,
+  machinePreset,
+  type RasterTiming,
+} from "../machine/config";
 import { createMachine } from "../machine/machine";
 import { loadBundledRom } from "../rom/bundledRom";
 import { normalizeRomPair, replaceRomPage } from "../rom/romPair";
@@ -82,6 +87,7 @@ export interface MachineLike {
     autoRun?: boolean,
     dirty?: boolean,
     drive?: DiskDrive,
+    metadata?: DiskMetadata,
   ): void | Promise<void>;
   runDisk?(index: number, drive?: DiskDrive): void | Promise<void>;
   ejectDisk?(drive?: DiskDrive): void | Promise<void>;
@@ -117,6 +123,7 @@ export interface MachineLike {
   readonly extendedMode?: boolean;
   readonly showTechnicalFields?: boolean;
   readonly cpuLoad: number | null;
+  readonly contentionTStates: number | null;
   readonly memoryMapping?: MemoryMapping;
   readonly active48kMode?: boolean;
   readonly hasFrame: boolean;
@@ -127,6 +134,7 @@ export interface MachineLike {
   setTurbo(enabled: boolean): void;
   setReset(pressed: boolean): void;
   setVideoPreset(preset: VideoPreset): void;
+  setLateInt?(enabled: boolean): void;
   setBorderSampleOffset?(value: BorderSampleOffset): void;
   advancePixels(count: number): number;
   advanceFrame(): void;
@@ -149,6 +157,7 @@ export interface RuntimeStatus {
   ticks: number;
   extendedMode?: boolean;
   cpuLoad: number | null;
+  contentionTStates: number | null;
   memoryMapping: MemoryMapping | null;
   active48kMode: boolean;
   framePosition: number;
@@ -167,12 +176,14 @@ export interface CreateStoreDeps {
   loadBundledRom?: (name?: "48.rom" | "128.rom") => Promise<RomRecord | null>;
   backend?: StorageBackend;
   machineFactory?: (options: {
+    model?: MachineModel;
     rom: Uint8Array;
     cpu7?: boolean;
     mode48k?: boolean;
     rtcEnabled?: boolean;
     videoPreset?: VideoPreset;
     borderSampleOffset?: BorderSampleOffset;
+    lateInt?: boolean;
   }) => MachineLike;
   hostLoopFactory?: (
     machine: MachineLike,
@@ -262,7 +273,11 @@ export interface Store {
   readonly frameVersion: Accessor<number>;
   readonly isRunning: Accessor<boolean>;
   readonly fps: Accessor<number | null>;
+  readonly machineModel: Accessor<MachineModel>;
+  setMachineModel(model: string): void;
   readonly videoPreset: Accessor<VideoPreset>;
+  readonly lateInt: Accessor<boolean>;
+  setLateInt(enabled: boolean): void;
   readonly borderSampleOffset: Accessor<BorderSampleOffset>;
   readonly turbo: Accessor<boolean>;
   readonly mode48k: Accessor<boolean>;
@@ -310,9 +325,10 @@ export async function createAppStore(
 ): Promise<Store> {
   const backend = deps.backend ?? openDefaultBackend();
   const config = loadConfig();
-  const initialVideoPreset =
+  const savedPreset =
     VIDEO_PRESETS.find((p) => p.id === config.videoPreset) ??
     PENTAGON_VIDEO_PRESET;
+  const initialVideoPreset = machinePreset(config.machineModel, savedPreset);
   const readBundledRom = async (name: "48.rom" | "128.rom") => {
     const record = await (deps.loadBundledRom ?? loadBundledRom)(name);
     if (!record) throw new Error(`Bundled ${name} could not be loaded.`);
@@ -461,6 +477,7 @@ export async function createAppStore(
       pc: 0,
       ticks: 0,
       cpuLoad: null,
+      contentionTStates: null,
       memoryMapping: null,
       active48kMode: true,
       framePosition: 0,
@@ -477,13 +494,18 @@ export async function createAppStore(
     const [frameVersion, setFrameVersion] = createSignal(0);
     const [isRunning, setIsRunning] = createSignal(false);
     const [fps, setFps] = createSignal<number | null>(null);
+    const [machineModel, setMachineModelSignal] = createSignal(
+      config.machineModel,
+    );
+    const [lvivLateInt, setLvivLateInt] = createSignal(config.lvivLateInt);
     const [videoPreset, setVideoPresetSignal] =
-      createSignal<VideoPreset>(initialVideoPreset);
+      createSignal(initialVideoPreset);
     const [borderSampleOffset, setBorderSampleOffsetSignal] =
       createSignal<BorderSampleOffset>(config.borderSampleOffset);
     const [mode48k, set48kModeSignal] = createSignal(config.mode48k);
     const [rtcEnabled, setRtcEnabledSignal] = createSignal(config.rtcEnabled);
-    const [turbo, setTurboSignal] = createSignal(config.turbo);
+    const [pentagonTurbo, setTurboSignal] = createSignal(config.turbo);
+    const turbo = () => machineModel() === "pentagon" && pentagonTurbo();
     const [freeRun, setFreeRunSignal] = createSignal(config.freeRun);
     const [showTechnicalFields, setShowTechnicalFieldsSignal] = createSignal(
       config.showTechnicalFields,
@@ -564,9 +586,11 @@ export async function createAppStore(
           ayVolume: ayVolume(),
           ayStereo: ayStereo(),
           ayMiddle: ayMiddle(),
+          machineModel: machineModel(),
+          lvivLateInt: lvivLateInt(),
           videoPreset: videoPreset().id,
           borderSampleOffset: borderSampleOffset(),
-          turbo: turbo(),
+          turbo: pentagonTurbo(),
           mode48k: mode48k(),
           rtcEnabled: rtcEnabled(),
           freeRun: freeRun(),
@@ -627,6 +651,7 @@ export async function createAppStore(
           pc: 0,
           ticks: 0,
           cpuLoad: null,
+          contentionTStates: null,
           memoryMapping: null,
           active48kMode: true,
           framePosition: 0,
@@ -667,6 +692,7 @@ export async function createAppStore(
           ticks: elapsedTicks,
           extendedMode: active.extendedMode,
           cpuLoad: active.cpuLoad,
+          contentionTStates: active.contentionTStates,
           memoryMapping: active.memoryMapping ?? null,
           active48kMode,
           framePosition: Math.max(0, Math.floor(active.framePosition)),
@@ -688,52 +714,77 @@ export async function createAppStore(
       setFps(null);
     };
 
-    const installMachine = (record: RomRecord): boolean => {
-      let next: MachineLike;
-      let selected: RomRecord;
+    const selectBoard = (model: MachineModel) => {
+      batch(() => {
+        setMachineModelSignal(model);
+        setVideoPresetSignal(machinePreset(model));
+        persistConfig();
+      });
+    };
+
+    let disposed = false;
+    let replacing = false;
+    // Keep the old machine and its dirty media available until every
+    // asynchronous part of the replacement has succeeded.
+    const activateRom = async (
+      record: RomRecord,
+      model = machineModel(),
+    ): Promise<boolean> => {
+      const active = machine();
+      const switching = model !== machineModel();
+      let resume = isRunning();
+      const alreadyBusy = filesBusy();
+      let next: MachineLike | undefined;
+      replacing = true;
+      setFilesBusy(true);
       setError(null);
       try {
-        selected = normalizeRomPair(record);
+        // pauseExecution clears the running flag synchronously, so the
+        // host adapter won't enqueue a second pause while we await its reply.
+        const stopped =
+          active instanceof WorkerMachine ? active.pauseExecution() : undefined;
+        if (active) store.pause();
+        if (stopped) await stopped;
+        if (disposed) return false;
+        const selected = normalizeRomPair(record);
         next = makeMachine({
           rom: new Uint8Array(selected.bytes),
-          cpu7: turbo(),
+          model,
+          cpu7: model === "pentagon" && pentagonTurbo(),
           mode48k: mode48k(),
           rtcEnabled: rtcEnabled(),
-          videoPreset: videoPreset(),
+          videoPreset: switching ? machinePreset(model) : videoPreset(),
+          lateInt: model === "lviv" && lvivLateInt(),
           borderSampleOffset: borderSampleOffset(),
         });
+        if (next instanceof WorkerMachine) await next.ready;
+        const selectedDos = dosRom();
+        if (selectedDos) {
+          const loaded = next.setDosRom?.(selectedDos.bytes);
+          if (loaded) await loaded;
+        }
+        for (const drive of [0, 1] as const) {
+          const state = driveState(active, drive);
+          if (!state?.id) continue;
+          if (!active?.exportDisk || !next.mountDisk)
+            throw new Error("Cannot transfer mounted disks.");
+          const bytes = await active.exportDisk(false, drive);
+          await next.mountDisk(
+            bytes,
+            state.id,
+            state.name,
+            false,
+            state.dirty,
+            drive,
+            {
+              geometryType: state.geometryType,
+              writtenSectors: state.writtenSectors,
+            },
+          );
+        }
+        if (disposed || active !== machine()) return false;
         next.setShowTechnicalFields?.(showTechnicalFields());
-      } catch (cause) {
-        setError(messageForError(cause, "The machine could not be created."));
-        return false;
-      }
-
-      const selectedDos = dosRom();
-      if (selectedDos) void next.setDosRom?.(selectedDos.bytes);
-      stopLoop();
-      setRom({ ...selected, updatedAt: Date.now() });
-      unsubscribeKeyboard?.();
-      const previousKeyboard = machine()?.keyboard;
-      if (previousKeyboard?.hostCapsLock !== undefined) {
-        next.keyboard.observeHostCapsLock(previousKeyboard.hostCapsLock);
-        next.keyboard.capsSyncActive = previousKeyboard.capsSyncActive;
-      }
-      kempston.reset();
-      previousKeyboard?.releaseAll();
-      machine()?.setPcmSink?.();
-      machine()?.dispose?.();
-      audio.reset();
-      next.setPcmSink?.((samples, frames, rate) =>
-        audio.consume(samples, frames, rate),
-      );
-      setMachine(next);
-      kempston.install();
-      unsubscribeKeyboard = next.keyboard.subscribe(() =>
-        setKeyboardVersion((v) => v + 1),
-      );
-      setKeyboardVersion((v) => v + 1);
-      try {
-        loop = makeHostLoop(next, {
+        const nextLoop = makeHostLoop(next, {
           onUpdate: refresh,
           onFps: setFps,
           freeRun,
@@ -748,12 +799,46 @@ export async function createAppStore(
             refresh();
           },
         });
+        stopLoop();
+        loop = nextLoop;
+        setRom({ ...selected, updatedAt: Date.now() });
+        unsubscribeKeyboard?.();
+        const previousKeyboard = active?.keyboard;
+        if (previousKeyboard?.hostCapsLock !== undefined) {
+          next.keyboard.observeHostCapsLock(previousKeyboard.hostCapsLock);
+          next.keyboard.capsSyncActive = previousKeyboard.capsSyncActive;
+        }
+        kempston.reset();
+        previousKeyboard?.releaseAll();
+        active?.setPcmSink?.();
+        audio.reset();
+        next.setPcmSink?.((samples, frames, rate) =>
+          audio.consume(samples, frames, rate),
+        );
+        const installed = next;
+        batch(() => {
+          setMachine(installed);
+          if (switching) selectBoard(model);
+        });
+        kempston.install();
+        unsubscribeKeyboard = next.keyboard.subscribe(() =>
+          setKeyboardVersion((v) => v + 1),
+        );
+        setKeyboardVersion((v) => v + 1);
+        active?.dispose?.();
+        refresh();
+        // A successful board switch always waits for Run at cold slot zero.
+        if (switching) resume = false;
+        return true;
       } catch (cause) {
-        setError(messageForError(cause, "The host loop could not be created."));
-        loop = undefined;
+        setError(messageForError(cause, "The machine could not be created."));
+        return false;
+      } finally {
+        if (next !== machine()) next?.dispose?.();
+        replacing = false;
+        setFilesBusy(alreadyBusy);
+        if (!disposed && resume) store.run();
       }
-      refresh();
-      return true;
     };
 
     const persistRom = async (record: RomRecord): Promise<void> => {
@@ -800,51 +885,6 @@ export async function createAppStore(
       }
     };
 
-    const activateRom = (record: RomRecord): boolean => installMachine(record);
-    const hasMountedDisk = (active: MachineLike | null) =>
-      ([0, 1] as const).some((drive) => !!driveState(active, drive)?.id);
-    const activateWithDisk = async (record: RomRecord): Promise<boolean> => {
-      const active = machine();
-      if (!active?.exportDisk || !hasMountedDisk(active))
-        return activateRom(record);
-      const alreadyBusy = filesBusy();
-      const wasRunning = isRunning();
-      setFilesBusy(true);
-      store.pause();
-      try {
-        if (active instanceof WorkerMachine) await active.pauseExecution();
-        const media: {
-          bytes: Uint8Array;
-          state: DiskState;
-          drive: DiskDrive;
-        }[] = [];
-        for (const drive of [0, 1] as const) {
-          const state = driveState(active, drive);
-          if (state?.id)
-            media.push({
-              bytes: await active.exportDisk(false, drive),
-              state,
-              drive,
-            });
-        }
-        if (active !== machine() || !activateRom(record)) return false;
-        for (const { bytes, state, drive } of media)
-          await machine()?.mountDisk?.(
-            bytes,
-            state.id,
-            state.name,
-            false,
-            state.dirty,
-            drive,
-          );
-        refresh();
-        return true;
-      } finally {
-        if (active === machine() && wasRunning) store.run();
-        setFilesBusy(alreadyBusy);
-      }
-    };
-
     const loadRomPage = async (
       read: () => Promise<RomRecord>,
       slot: RomSlot,
@@ -855,9 +895,7 @@ export async function createAppStore(
       try {
         const input = await read();
         const record = replaceRomPage(rom(), input, slot);
-        const wasRunning = isRunning();
-        if (!(await activateWithDisk(record))) return;
-        if (wasRunning) store.run();
+        if (!(await activateRom(record))) return;
         store.focusScreen();
         await persistRom(record);
       } catch (cause) {
@@ -1328,6 +1366,13 @@ export async function createAppStore(
       },
       fps,
       videoPreset,
+      lateInt: () => machineModel() === "lviv" && lvivLateInt(),
+      setLateInt(enabled) {
+        if (machineModel() !== "lviv" || enabled === lvivLateInt()) return;
+        machine()?.setLateInt?.(enabled);
+        setLvivLateInt(enabled);
+        persistConfig();
+      },
       borderSampleOffset,
       setBorderSampleOffset(value) {
         if (!isBorderSampleOffset(value) || value === borderSampleOffset())
@@ -1361,6 +1406,7 @@ export async function createAppStore(
       },
       freeRun,
       setExtendedMode(enabled: boolean) {
+        if (machineModel() === "lviv") return;
         machine()?.setExtendedMode?.(enabled);
         refresh();
       },
@@ -1383,6 +1429,7 @@ export async function createAppStore(
         persistConfig();
       },
       run() {
+        if (replacing) return;
         const active = machine();
         if (active?.diskState?.romRequired) {
           setError(ROM_REQUIRED);
@@ -1410,6 +1457,7 @@ export async function createAppStore(
         }
       },
       stepFrame() {
+        if (replacing) return;
         const active = machine();
         if (active?.diskState?.romRequired) {
           setError(ROM_REQUIRED);
@@ -1445,24 +1493,27 @@ export async function createAppStore(
           setError("There is no ROM to cold boot.");
           return;
         }
-        const wasRunning = isRunning();
-        const finishBoot = () => {
-          if (wasRunning) store.run();
-          store.focusScreen();
-        };
-        if (!hasMountedDisk(machine())) {
-          if (activateRom(selected)) finishBoot();
+        void activateRom(selected).then((installed) => {
+          if (installed && !disposed) store.focusScreen();
+        });
+      },
+      machineModel,
+      setMachineModel(model) {
+        if (
+          filesBusy() ||
+          model === machineModel() ||
+          (model !== "pentagon" && model !== "lviv")
+        )
           return;
+        const selected = rom();
+        if (selected) void activateRom(selected, model);
+        else {
+          selectBoard(model);
+          refresh();
         }
-        void (async () => {
-          try {
-            if (await activateWithDisk(selected)) finishBoot();
-          } catch (cause) {
-            setError(messageForError(cause, "Cold boot failed."));
-          }
-        })();
       },
       setVideoPreset(id: string) {
+        if (machineModel() === "lviv") return;
         const next = VIDEO_PRESETS.find((p) => p.id === id);
         if (!next || next.id === videoPreset().id) return;
         const wasRunning = isRunning();
@@ -1511,6 +1562,7 @@ export async function createAppStore(
         setFps(null);
       },
       setTurbo(enabled: boolean) {
+        if (machineModel() === "lviv") return;
         setTurboSignal(enabled);
         persistConfig();
         const active = machine();
@@ -1564,6 +1616,7 @@ export async function createAppStore(
         setError(null);
       },
       dispose() {
+        disposed = true;
         kempston.dispose();
         resolveDiskChange?.("cancel");
         machine()?.keyboard.releaseAll();
@@ -1606,7 +1659,7 @@ export async function createAppStore(
         const saved = await backend.loadRom();
         if (saved) {
           const record = normalizeRomPair(saved);
-          if (activateRom(record)) {
+          if (await activateRom(record)) {
             setStorage({
               state: backend.persistent ? "saved" : "session-only",
               persistent: backend.persistent,
@@ -1629,7 +1682,7 @@ export async function createAppStore(
             const bundled = await (deps.loadBundledRom ?? loadBundledRom)();
             if (bundled) {
               const record = normalizeRomPair(bundled);
-              if (activateRom(record)) await persistRom(record);
+              if (await activateRom(record)) await persistRom(record);
             }
           } catch (cause) {
             setStorage({

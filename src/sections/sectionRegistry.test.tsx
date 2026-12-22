@@ -6,7 +6,7 @@ import { createAppStore, StoreProvider } from "../store";
 import { makeFakeLoop, makeFakeMachine } from "../test/fakes";
 import { defaultSectionIds } from "./sectionRegistry";
 
-it("places mounted media before Files and keeps Settings last in the app and registry", async () => {
+it("places Settings first and mounted media before Files in the app and registry", async () => {
   const store = await createAppStore({
     backend: new MemoryBackend(),
     machineFactory: () => makeFakeMachine(),
@@ -23,6 +23,7 @@ it("places mounted media before Files and keeps Settings last in the app and reg
         .getAllByRole("heading", { level: 2 })
         .map((heading) => heading.textContent),
     ).toEqual([
+      "Settings",
       "Machine",
       "Video",
       "Keyboard",
@@ -32,9 +33,9 @@ it("places mounted media before Files and keeps Settings last in the app and reg
       "Snapshot",
       "Files",
       "Kempston",
-      "Settings",
     ]);
     expect(defaultSectionIds()).toEqual([
+      "settings",
       "machine",
       "video",
       "keyboard",
@@ -44,7 +45,6 @@ it("places mounted media before Files and keeps Settings last in the app and reg
       "snapshot",
       "files",
       "kempston",
-      "settings",
     ]);
   } finally {
     view.unmount();

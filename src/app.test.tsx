@@ -1,8 +1,7 @@
 import { fireEvent, render } from "@solidjs/testing-library";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { App } from "./app";
-import { MemoryBackend } from "./storage/memory";
-import { ROM_SIZE } from "./storage/types";
+import { MemoryBackend, ROM_SIZE } from "./storage";
 import { createAppStore, StoreProvider } from "./store";
 import { makeFakeLoop, makeFakeMachine } from "./test/fakes";
 
@@ -97,16 +96,19 @@ describe("ZX Ladder shell", () => {
     expect(fresh.mounted.getByRole("button", { name: "Run" })).toBeEnabled();
   });
 
-  it("renders stacked machine, video, keyboard, and settings sections", async () => {
+  it("places Settings directly above Machine, Video and Keyboard", async () => {
     const mounted = await mount();
     cleanup = () => {
       mounted.mounted.unmount();
       mounted.store.dispose();
     };
-    expect(mounted.mounted.getByText("Machine")).toBeInTheDocument();
-    expect(mounted.mounted.getByText("Video")).toBeInTheDocument();
-    expect(mounted.mounted.getByText("Keyboard")).toBeInTheDocument();
-    expect(mounted.mounted.getByText("Settings")).toBeInTheDocument();
+    const sections = mounted.mounted.getAllByRole("heading", { level: 2 });
+    expect(sections.slice(0, 4).map((heading) => heading.textContent)).toEqual([
+      "Settings",
+      "Machine",
+      "Video",
+      "Keyboard",
+    ]);
     expect(
       mounted.mounted.getByText("Hardware-like ZX Spectrum emulator"),
     ).toBeInTheDocument();
@@ -124,7 +126,7 @@ describe("ZX Ladder shell", () => {
     expect(mounted.store.error()).toMatch(/exactly 16384 or 32768 bytes/);
   });
 
-  it("imports, persists, and steps a valid ROM without the old Todo UI", async () => {
+  it("imports, persists, and steps a valid ROM", async () => {
     const backend = new MemoryBackend({ persistent: true });
     const mounted = await mount(backend);
     cleanup = () => {
@@ -141,7 +143,6 @@ describe("ZX Ladder shell", () => {
       mounted.mounted.getByRole("button", { name: "Step frame" }),
     );
     expect(mounted.store.status().frames).toBe(1);
-    expect(mounted.mounted.queryByText("Add Todo")).toBeNull();
   });
 
   it("keeps a ROM active while reporting a persistence failure", async () => {

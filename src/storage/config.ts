@@ -7,6 +7,7 @@ import {
   VIDEO_PRESETS,
 } from "../devices/videoPresets";
 import { isKeyboardLayout, KEYBOARD_PROFILE_ID } from "../input/keyboardLayout";
+import type { MachineModel } from "../machine/config";
 
 export type Theme = "light" | "dark" | "system";
 export const CONFIG_KEY = "zx-ladder:config";
@@ -14,6 +15,9 @@ export const THEME_KEY = "zx-ladder:theme";
 export interface AppConfig {
   version: 1;
   kempston?: KempstonSettings;
+  machineModel: MachineModel;
+  lvivLateInt: boolean;
+  /** Pentagon preferences are retained while Lviv is selected. */
   videoPreset: string;
   borderSampleOffset: BorderSampleOffset;
   turbo: boolean;
@@ -50,6 +54,8 @@ export function sanitizeConfig(value: unknown): AppConfig {
   return {
     version: 1,
     kempston: sanitizeKempston(config.kempston),
+    machineModel: config.machineModel === "lviv" ? "lviv" : "pentagon",
+    lvivLateInt: config.lvivLateInt === true,
     videoPreset:
       VIDEO_PRESETS.find((p) => p.id === config.videoPreset)?.id ??
       PENTAGON_VIDEO_PRESET.id,

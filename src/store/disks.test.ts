@@ -3,7 +3,7 @@ import { waitFor } from "@solidjs/testing-library";
 import { expect, it } from "vitest";
 import type { DiskDrive } from "../devices/betaDisk";
 import { createMachine, type Machine } from "../machine/machine";
-import { MemoryBackend } from "../storage/memory";
+import { MemoryBackend } from "../storage";
 import { makeFakeLoop } from "../test/fakes";
 import { sclFixture } from "../test/scl";
 import { diskFixture } from "../test/trd";
@@ -76,6 +76,36 @@ it("preserves both modified disks across cold boot and Spectrum ROM replacement,
     expect(store.disks()?.[0].id).toBe("");
     expect(store.disks()?.[1].id).toBe(b);
     expect((store.machine() as Machine).exportDisk(false, 1)[5000]).toBe(93);
+  } finally {
+    store.dispose();
+  }
+});
+
+it("keeps physical geometry when the guest rewrites drive B's system sector", async () => {
+  const { store } = await setup();
+  try {
+    const m = store.machine() as Machine;
+    m.createDisk(1);
+    const d = m.disk;
+    d.write(0xff, 0x15); // B, side zero
+    d.write(0x5f, 9);
+    d.write(0x1f, 0xa0);
+    for (let i = 0; i < 256; i++) d.write(0x7f, 0);
+    const bytes = m.exportDisk(false, 1);
+    expect(bytes[0x8e3]).toBe(0);
+    expect(() => m.mountDisk(bytes, "bad", "bad.trd", false)).toThrow(
+      /geometry/,
+    );
+    store.setMachineModel("lviv");
+    await waitFor(() => expect(store.filesBusy()).toBe(false));
+    const replacement = store.machine() as Machine;
+    expect(replacement.model).toBe("lviv");
+    expect(replacement.diskStates[1].dirty).toBe(true);
+    replacement.disk.selectDrive(1);
+    expect(replacement.disk.geometry).toEqual({ tracks: 80, sides: 2 });
+    expect(Buffer.from(replacement.exportDisk(false, 1)).equals(bytes)).toBe(
+      true,
+    );
   } finally {
     store.dispose();
   }

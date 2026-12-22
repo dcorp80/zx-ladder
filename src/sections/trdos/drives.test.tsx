@@ -20,12 +20,12 @@ const namedDisk = (name: string) => {
   bytes.set(Array.from(name.padEnd(8).slice(0, 8), (c) => c.charCodeAt(0)));
   return bytes;
 };
-async function setup() {
+async function setup(rom = "48.rom") {
   const store = await createAppStore({
     backend: new MemoryBackend({
       initial: {
-        name: "48.rom",
-        bytes: new Uint8Array(readFileSync("public/roms/48.rom")),
+        name: rom,
+        bytes: new Uint8Array(readFileSync(`public/roms/${rom}`)),
       },
     }),
     machineFactory: createMachine,
@@ -184,6 +184,98 @@ it("keeps TR-DOS folded through single-disk autoload and either drive's header R
       expect(view.queryByRole("group", { name: "Drive A" })).toBeNull();
       expect(view.queryByRole("group", { name: "Drive B" })).toBeNull();
     }
+  } finally {
+    view.unmount();
+    store.dispose();
+  }
+});
+
+it("tints the library row and only the affected drives and catalog files", async () => {
+  const { store, view, machine } = await setup();
+  try {
+    await store.importFiles([
+      file("alpha.trd", namedDisk("alpha")),
+      file("bravo.trd", namedDisk("bravo")),
+    ]);
+    const alpha = view.getByText("alpha.trd").closest(".file-row");
+    const bravo = view.getByText("bravo.trd").closest(".file-row");
+    const id = store.files().find((f) => f.name === "alpha.trd")?.id;
+    if (!id) throw new Error("Fixture missing");
+    await store.mountDiskFile(id, 0);
+    await store.mountDiskFile(id, 1);
+    const a = view.getByRole("group", { name: "Drive A" });
+    const b = view.getByRole("group", { name: "Drive B" });
+    machine.disk.selectDrive(0);
+    machine.disk.changed(2560, 256);
+    store.refresh();
+    expect(alpha).toHaveClass("is-modified");
+    expect(alpha).toHaveTextContent("Unsaved on A");
+    expect(bravo).not.toHaveClass("is-modified");
+    expect(a).toHaveClass("is-modified");
+    expect(b).not.toHaveClass("is-modified");
+    expect(within(a).getByText("alpha.B").closest("tr")).not.toHaveClass(
+      "is-modified",
+    );
+    machine.disk.selectDrive(1);
+    machine.disk.changed(4096, 256);
+    store.refresh();
+    expect(alpha).toHaveTextContent("Unsaved on A and B");
+    expect(within(b).getByText("alpha.B").closest("tr")).toHaveClass(
+      "is-modified",
+    );
+    machine.exportDisk(true, 0);
+    store.refresh();
+    expect(alpha).toHaveTextContent("Unsaved on B");
+    expect(a).not.toHaveClass("is-modified");
+    fireEvent.click(view.getByRole("button", { name: "Collapse TR-DOS" }));
+    expect(view.getByText("B: alpha.trd")).toHaveClass("is-modified");
+    machine.exportDisk(true, 1);
+    store.refresh();
+    expect(view.getByText("B: alpha.trd")).not.toHaveClass("is-modified");
+    expect(alpha).not.toHaveClass("is-modified");
+    expect(alpha).not.toHaveTextContent("Unsaved");
+  } finally {
+    view.unmount();
+    store.dispose();
+  }
+});
+
+it("shows a modal when Files reloads a modified disk after a machine switch", async () => {
+  const { store, view, machine } = await setup("128.rom");
+  try {
+    await store.importFiles([file("demo.trd", diskFixture())]);
+    expect(store.isRunning()).toBe(true);
+    machine.disk.image[2560] = 42;
+    machine.disk.changed(2560, 256);
+    store.refresh();
+    store.setMachineModel("lviv");
+    await waitFor(() => expect(store.filesBusy()).toBe(false));
+    expect(store.machineModel()).toBe("lviv");
+    expect(store.isRunning()).toBe(false);
+    const load = view.getByRole("button", { name: "Load" });
+    expect(load.closest(".file-row")).toHaveClass("is-modified");
+    fireEvent.click(load);
+    const prompt = await view.findByRole("dialog", {
+      name: "Drive A has changes",
+    });
+    expect(prompt).toHaveAttribute("open");
+    expect(prompt).toHaveTextContent("demo.trd");
+    expect(load).toBeDisabled();
+    // Escape triggers the native dialog's cancel event.
+    fireEvent(prompt, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(load).toBeEnabled());
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(store.isRunning()).toBe(false);
+    expect((store.machine() as Machine).disk.image[2560]).toBe(42);
+    fireEvent.click(load);
+    const retry = await view.findByRole("dialog");
+    fireEvent.click(within(retry).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(load).toBeEnabled());
+    expect(store.error()).toBeNull();
+    expect(store.isRunning()).toBe(true);
+    expect(store.disk()?.dirty).toBe(false);
+    expect(load.closest(".file-row")).not.toHaveClass("is-modified");
+    expect((store.machine() as Machine).disk.image[2560]).toBe(0);
   } finally {
     view.unmount();
     store.dispose();

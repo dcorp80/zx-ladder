@@ -17,20 +17,28 @@ const SECTOR_BYTES = 256;
 // At 250 kbit/s a byte takes 32 µs, or 224 slots of the 7 MHz machine clock.
 const DISK_BYTE_TICKS = 224;
 
-interface DriveMedia {
+/** Preserve the physical layout and unsaved writes across a machine change. */
+export interface DiskMetadata {
+  geometryType?: number;
+  writtenSectors?: Uint8Array;
+}
+
+type DiskFile = TrdFile & { modified?: boolean };
+
+interface DriveMedia extends DiskMetadata {
   bytes?: Uint8Array;
   geometry: TrdGeometry;
   fileId: string;
   name: string;
   dirty: boolean;
-  catalog: TrdFile[];
+  catalog: DiskFile[];
 }
 
-export interface DiskState {
+export interface DiskState extends DiskMetadata {
   id: string;
   name: string;
   dirty: boolean;
-  catalog: TrdFile[];
+  catalog: DiskFile[];
   romRequired: boolean;
   dosEnabled: boolean;
 }
@@ -91,9 +99,6 @@ export class BetaDisk implements Device, NmiTarget {
   }
   get dirty(): boolean {
     return this.selected?.dirty ?? false;
-  }
-  set dirty(value: boolean) {
-    if (this.selected) this.selected.dirty = value;
   }
   romRequired = false;
   get magicPending() {
@@ -191,8 +196,15 @@ export class BetaDisk implements Device, NmiTarget {
       write: (_a, v) => this.write(lowValue, v),
     }));
   }
-  private catalog(bytes: Uint8Array): TrdFile[] {
-    return trdCatalog(bytes).map((file) => {
+  private catalog(bytes: Uint8Array, written?: Uint8Array): DiskFile[] {
+    return trdCatalog(bytes).map((file: DiskFile) => {
+      // Use the current allocation, even when data was written before its directory entry.
+      const first = file.offset / SECTOR_BYTES;
+      if (
+        first >= SECTORS_PER_SIDE &&
+        written?.subarray(first, first + file.sectors).includes(1)
+      )
+        file.modified = true;
       if (file.ext !== "B") return file;
       try {
         trdBasic(bytes, file);
@@ -215,6 +227,8 @@ export class BetaDisk implements Device, NmiTarget {
   stateFor(drive: DiskDrive): DiskState {
     const media = this.media[drive];
     return {
+      geometryType: media?.geometryType,
+      writtenSectors: media?.writtenSectors,
       id: media?.fileId ?? "",
       name: media?.name ?? "",
       dirty: media?.dirty ?? false,
@@ -234,23 +248,36 @@ export class BetaDisk implements Device, NmiTarget {
     return bytes;
   }
   setDirty(drive: DiskDrive, dirty: boolean): void {
-    this.media[drive].dirty = dirty;
+    const media = this.media[drive];
+    media.dirty = dirty;
+    if (!dirty && media.writtenSectors) {
+      media.writtenSectors = undefined;
+      media.catalog = media.bytes ? this.catalog(media.bytes) : [];
+    }
   }
   createDisk(drive: DiskDrive): void {
     const letter = drive === 0 ? "a" : "b";
     this.mount(createTrd(), `blank:${letter}`, `blank-${letter}.trd`, drive);
   }
-  mount(bytes: Uint8Array, id: string, name: string, drive: DiskDrive = 0) {
-    const geometry = trdGeometry(bytes);
+  mount(
+    bytes: Uint8Array,
+    id: string,
+    name: string,
+    drive: DiskDrive = 0,
+    { geometryType = bytes[0x8e3], writtenSectors }: DiskMetadata = {},
+  ) {
+    const geometry = trdGeometry(bytes, geometryType);
     const media = this.media[drive];
     if (!media) throw new Error("Unsupported disk drive.");
     if (drive === this.drive && this.buffer) this.finish(4);
     media.bytes = bytes.slice();
     media.geometry = geometry;
+    media.geometryType = geometryType;
     media.fileId = id;
     media.name = name;
-    media.dirty = false;
-    media.catalog = this.catalog(bytes);
+    media.dirty = !!writtenSectors;
+    media.writtenSectors = writtenSectors?.slice();
+    media.catalog = this.catalog(bytes, media.writtenSectors);
   }
   eject(drive: DiskDrive = 0) {
     const media = this.media[drive];
@@ -286,10 +313,22 @@ export class BetaDisk implements Device, NmiTarget {
     if (this.dosActive)
       this.paging?.selectGuestRom(this.rom ? ExtensionRom.Disk : undefined);
   }
-  changed() {
-    this.dirty = true;
-    if (this.selected)
-      this.selected.catalog = this.bytes ? this.catalog(this.bytes) : [];
+  changed(offset = 0, length = 0) {
+    const media = this.selected;
+    if (!media?.bytes) return;
+    media.dirty = true;
+    if (length) {
+      const { tracks, sides } = media.geometry;
+      media.writtenSectors ??= new Uint8Array(
+        tracks * sides * SECTORS_PER_SIDE,
+      );
+      media.writtenSectors.fill(
+        1,
+        offset / SECTOR_BYTES,
+        (offset + length) / SECTOR_BYTES,
+      );
+    }
+    media.catalog = this.catalog(media.bytes, media.writtenSectors);
   }
   private finish(error = 0) {
     this.status = error;
@@ -381,7 +420,7 @@ export class BetaDisk implements Device, NmiTarget {
         this.bytes = expanded;
       }
       this.image.set(this.buffer, this.writeOffset);
-      this.changed();
+      this.changed(this.writeOffset, this.buffer.length);
     }
     if (this.multi && ++this.sector <= SECTORS_PER_SIDE) this.transfer(write);
     else this.finish();

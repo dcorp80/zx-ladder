@@ -1,5 +1,5 @@
 import type { CpuState, Z80Cpu } from "@dcorp80/z80cpu";
-import type { BetaDisk, DiskDrive } from "../devices/betaDisk";
+import type { BetaDisk, DiskDrive, DiskMetadata } from "../devices/betaDisk";
 import type { BankedMemory } from "../devices/memory";
 import {
   basicTape,
@@ -43,8 +43,9 @@ export class TrdosService {
     autoRun = true,
     dirty = false,
     drive: DiskDrive = 0,
+    metadata?: DiskMetadata,
   ): void {
-    this.disk.mount(bytes, id, name, drive);
+    this.disk.mount(bytes, id, name, drive, metadata);
     this.disk.setDirty(drive, dirty);
     if (autoRun) {
       const boot = trdBoot(this.disk.stateFor(drive).catalog);
@@ -171,7 +172,7 @@ export class TrdosService {
             }
             for (let i = 0; i < count; i++)
               image[offset + i] = this.memory.read(hl + i);
-            this.disk.changed();
+            this.disk.changed(offset, count);
           }
           const next = sector + r.b;
           r.d = Math.floor(next / 16);

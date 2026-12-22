@@ -243,13 +243,17 @@ export class DeviceBus {
         : read;
     }
   }
+  // A CPU-only claim can supply a final byte while removing its ROM overlay.
+  // Keep that reply driven until RD ends, without replaying the claim.
+  private cpuReadReply?: number;
   readCpuMemory(address: number, opcode: boolean, cpu: Z80Cpu): number {
+    const read = (opcode ? this.opcodeReads : this.dataReads)[address >>> 8];
+    this.cpuReadReply = read?.(address, opcode, cpu);
+    return this.readCpuLevel(address);
+  }
+  readCpuLevel(address: number): number {
+    if (this.cpuReadReply !== undefined) return this.cpuReadReply & 255;
     const page = address >>> 8;
-    const read = (opcode ? this.opcodeReads : this.dataReads)[page];
-    if (read) {
-      const byte = read(address, opcode, cpu);
-      if (byte !== undefined) return byte & 255;
-    }
     const direct = this.directCpuMemory[page];
     return direct
       ? direct(address) & 255
@@ -257,7 +261,8 @@ export class DeviceBus {
   }
   /** The NMI return PC is on the bus, but no opcode executes here. */
   readDiscardedM1(address: number): number {
-    return this.readMemory(address);
+    this.cpuReadReply = this.readMemory(address);
+    return this.cpuReadReply;
   }
   readMemory(address: number): number {
     const page = address >>> 8;

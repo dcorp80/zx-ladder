@@ -65,10 +65,11 @@ export class WorkerEngine {
   private tapeCatalog?: TapeState["catalog"];
   private readonly diskCatalogs: DiskState["catalog"][] = [];
   private driveUpdate(disk: DiskState, drive: DiskDrive) {
-    const { catalog, ...status } = disk;
+    // The sector map changes with the catalog. Keep both out of ordinary frame updates.
+    const { catalog, writtenSectors, ...status } = disk;
     if (catalog === this.diskCatalogs[drive]) return status;
     this.diskCatalogs[drive] = catalog;
-    return disk;
+    return { ...status, catalog, writtenSectors };
   }
   private state(): MachineState {
     const m = this.machine;
@@ -93,6 +94,7 @@ export class WorkerEngine {
       extendedMode: m.extendedMode,
       showTechnicalFields: m.showTechnicalFields,
       cpuLoad: m.cpuLoad,
+      contentionTStates: m.contentionTStates,
       active48kMode: m.active48kMode,
       memoryMapping: m.memoryMapping,
       tape: m.tape.status,
@@ -331,11 +333,13 @@ export class WorkerEngine {
       this.pendingExtended = undefined;
       this.rawFrames = c.rawFrames ?? false;
       this.machine = createMachine({
+        model: c.model,
         rom: c.rom,
         mode48k: c.mode48k,
         rtcEnabled: c.rtcEnabled,
         videoPreset: c.preset,
         borderSampleOffset: c.borderSampleOffset,
+        lateInt: c.lateInt,
         cpu7: c.turbo,
       });
       this.frameBuffer = new Uint8ClampedArray(this.frameBytes());
@@ -376,6 +380,9 @@ export class WorkerEngine {
           break;
         case "video":
           m.setVideoPreset(c.preset);
+          break;
+        case "lateInt":
+          m.setLateInt(c.value);
           break;
         case "borderSampleOffset":
           m.setBorderSampleOffset(c.value);
@@ -479,7 +486,15 @@ export class WorkerEngine {
           m.createDisk(c.drive);
           break;
         case "diskMount":
-          m.mountDisk(c.bytes, c.id, c.name, c.autoRun, c.dirty, c.drive);
+          m.mountDisk(
+            c.bytes,
+            c.id,
+            c.name,
+            c.autoRun,
+            c.dirty,
+            c.drive,
+            c.metadata,
+          );
           break;
         case "diskRun":
           m.runDisk(c.index, c.drive);

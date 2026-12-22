@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { createMachine } from "../machine/machine";
-import { MemoryBackend } from "../storage/memory";
+import { MemoryBackend } from "../storage";
 import { makeFakeLoop } from "../test/fakes";
 import { createAppStore, MACHINE_METER_REFRESH_MS } from ".";
 

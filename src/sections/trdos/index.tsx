@@ -5,12 +5,66 @@ import {
   For,
   Index,
   on,
+  onCleanup,
+  onMount,
   Show,
 } from "solid-js";
 import type { DiskDrive } from "../../devices/betaDisk";
 import { trdBoot } from "../../files/trd";
 import { useStore } from "../../store";
 import { SectionFrame } from "../frame";
+
+function DiskChangeDialog() {
+  const store = useStore();
+  const drive = () => store.diskChangePendingDrive() ?? 0;
+  let dialog!: HTMLDialogElement;
+  // Files can request a replacement while the TR-DOS panel is off screen.
+  onMount(() => dialog.showModal());
+  onCleanup(() => dialog.close());
+  return (
+    <dialog
+      ref={dialog}
+      class="disk-change-dialog"
+      aria-labelledby="disk-change-title"
+      aria-describedby="disk-change-message"
+      onCancel={(event) => {
+        event.preventDefault();
+        store.resolveDiskChange("cancel");
+      }}
+    >
+      <h3 id="disk-change-title">
+        Drive {drive() === 1 ? "B" : "A"} has changes
+      </h3>
+      <p id="disk-change-message">
+        Download a copy of <strong>{store.disks()?.[drive()].name}</strong>{" "}
+        before continuing? If you discard, you’ll lose the unsaved changes.
+      </p>
+      <div class="media-actions">
+        <button
+          class="btn"
+          type="button"
+          onClick={() => store.resolveDiskChange("cancel")}
+        >
+          Cancel
+        </button>
+        <button
+          class="btn btn-danger"
+          type="button"
+          onClick={() => store.resolveDiskChange("discard")}
+        >
+          Discard
+        </button>
+        <button
+          class="btn btn-accent"
+          type="button"
+          onClick={() => store.resolveDiskChange("download")}
+        >
+          Download
+        </button>
+      </div>
+    </dialog>
+  );
+}
 
 export function TrdosSection() {
   const store = useStore();
@@ -41,7 +95,15 @@ export function TrdosSection() {
               return (
                 <Show when={disk()?.id}>
                   <div class="media-header-drive">
-                    <span class="media-header-name" title={disk()?.name}>
+                    <span
+                      class="media-header-name"
+                      classList={{ "is-modified": disk()?.dirty }}
+                      title={
+                        disk()?.dirty
+                          ? `${disk()?.name} · Unsaved changes`
+                          : disk()?.name
+                      }
+                    >
                       {drive === 0 ? "A" : "B"}: {disk()?.name}
                     </span>
                     <Show when={boot()}>
@@ -83,6 +145,7 @@ export function TrdosSection() {
                   classList={{
                     "disk-drive-a": drive === 0,
                     "disk-drive-b": drive === 1,
+                    "is-modified": disk()?.dirty,
                   }}
                   aria-label={label}
                 >
@@ -145,9 +208,17 @@ export function TrdosSection() {
                         <tbody>
                           <Index each={disk()?.catalog}>
                             {(file) => (
-                              <tr>
+                              <tr
+                                classList={{ "is-modified": file().modified }}
+                              >
                                 <td>
                                   {file().name}.{file().ext}
+                                  <Show when={file().modified}>
+                                    <small class="file-modified">
+                                      {" "}
+                                      · Unsaved
+                                    </small>
+                                  </Show>
                                 </td>
                                 <td>
                                   {file().ext === "B"
@@ -295,40 +366,7 @@ export function TrdosSection() {
           </div>
         </Show>
         <Show when={store.diskChangePending()}>
-          <div
-            class="media-notice"
-            role="dialog"
-            aria-label="Keep modified disk"
-            aria-modal="true"
-          >
-            <p>
-              Drive {store.diskChangePendingDrive() === 1 ? "B" : "A"} has
-              changes. Download them before continuing?
-            </p>
-            <div class="media-actions">
-              <button
-                class="btn"
-                type="button"
-                onClick={() => store.resolveDiskChange("download")}
-              >
-                Download
-              </button>
-              <button
-                class="btn"
-                type="button"
-                onClick={() => store.resolveDiskChange("discard")}
-              >
-                Discard
-              </button>
-              <button
-                class="btn"
-                type="button"
-                onClick={() => store.resolveDiskChange("cancel")}
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
+          <DiskChangeDialog />
         </Show>
       </div>
     </SectionFrame>

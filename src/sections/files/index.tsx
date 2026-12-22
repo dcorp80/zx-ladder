@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { snapshotFile } from "../../files/snapshot";
 import { useStore } from "../../store";
 import { SectionFrame } from "../frame";
@@ -7,6 +7,18 @@ export function FilesSection() {
   let input!: HTMLInputElement;
   const [replacements, setReplacements] = createSignal<string[]>([]);
   const groups = () => [...new Set(store.files().map((f) => f.group))];
+  // Only invalidate library rows when a modified copy changes identity.
+  const dirtyFile = (drive: 0 | 1) =>
+    createMemo(() => {
+      const disk = store.disks()?.[drive];
+      return disk?.dirty ? disk.id : undefined;
+    });
+  const dirtyA = dirtyFile(0);
+  const dirtyB = dirtyFile(1);
+  const modifiedDrives = (id: string) => {
+    if (dirtyA() === id) return dirtyB() === id ? "A and B" : "A";
+    return dirtyB() === id ? "B" : undefined;
+  };
   const collisions = () =>
     store
       .pendingImport()
@@ -111,7 +123,10 @@ export function FilesSection() {
               </Show>
               <For each={store.files().filter((f) => f.group === group)}>
                 {(file) => (
-                  <div class="file-row">
+                  <div
+                    class="file-row"
+                    classList={{ "is-modified": !!modifiedDrives(file.id) }}
+                  >
                     <div class="file-name">
                       <strong>{file.name}</strong>
                       <small>
@@ -119,6 +134,14 @@ export function FilesSection() {
                           ? `${file.size} bytes`
                           : `${(file.size / 1024).toFixed(1)} KiB`}
                         {file.warning ? ` · ${file.warning}` : ""}
+                        <Show when={modifiedDrives(file.id)}>
+                          {(drives) => (
+                            <span class="file-modified">
+                              {" "}
+                              · Unsaved on {drives()}
+                            </span>
+                          )}
+                        </Show>
                       </small>
                     </div>
                     <div class="file-actions">

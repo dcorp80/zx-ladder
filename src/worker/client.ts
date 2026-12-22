@@ -1,5 +1,5 @@
 import type { SoundSettings, StereoSink } from "../audio/mixer";
-import type { DiskDrive, DiskState } from "../devices/betaDisk";
+import type { DiskDrive, DiskMetadata, DiskState } from "../devices/betaDisk";
 import {
   compactCaptureMinimum,
   compactCaptureViews,
@@ -17,12 +17,15 @@ import type { MemoryMapping } from "../devices/memory";
 import {
   type BorderSampleOffset,
   isBorderSampleOffset,
-  PENTAGON_VIDEO_PRESET,
   type VideoPreset,
 } from "../devices/videoPresets";
 import type { Snapshot } from "../files/snapshot";
 import type { TapeState } from "../files/tape";
-import { rasterTiming } from "../machine/config";
+import {
+  type MachineModel,
+  machinePreset,
+  rasterTiming,
+} from "../machine/config";
 import { createCounters } from "../machine/counters";
 import type { MachineOptions } from "../machine/machine";
 import type { CreateStoreDeps, HostLoopLike, MachineLike } from "../store";
@@ -115,11 +118,16 @@ function mergeDrive(
       previous.id === next.id &&
       previous.name === next.name &&
       previous.dirty === next.dirty &&
+      previous.geometryType === next.geometryType &&
       previous.dosEnabled === next.dosEnabled &&
       previous.romRequired === next.romRequired
     )
       return previous;
-    return { ...next, catalog: previous.catalog };
+    return {
+      ...next,
+      catalog: previous.catalog,
+      writtenSectors: previous.writtenSectors,
+    };
   }
   return { ...next, catalog: next.catalog ?? [] };
 }
@@ -209,10 +217,13 @@ export class WorkerMachine implements MachineLike {
   };
   frameCount = 0;
   framePosition = 0;
+  readonly model: MachineModel;
+  readonly ready: Promise<void>;
   cpu7: boolean;
   extendedMode = false;
   showTechnicalFields = true;
   cpuLoad: number | null = null;
+  contentionTStates: number | null = null;
   active48kMode: boolean;
   memoryMapping: MemoryMapping = { ramPage: 0, romPage: 0, screenPage: 5 };
   hasFrame = false;
@@ -236,18 +247,21 @@ export class WorkerMachine implements MachineLike {
     options: Pick<
       MachineOptions,
       | "rom"
+      | "model"
       | "cpu7"
       | "videoPreset"
       | "borderSampleOffset"
+      | "lateInt"
       | "mode48k"
       | "rtcEnabled"
     >,
   ) {
-    this.videoPreset = options.videoPreset ?? PENTAGON_VIDEO_PRESET;
+    this.model = options.model ?? "pentagon";
+    this.videoPreset = machinePreset(this.model, options.videoPreset);
     this.borderSampleOffsetPreference = options.borderSampleOffset ?? "preset";
     if (!isBorderSampleOffset(this.borderSampleOffsetPreference))
       throw new RangeError("Invalid border colour delay");
-    this.cpu7 = options.cpu7 ?? false;
+    this.cpu7 = this.model === "pentagon" && !!options.cpu7;
     this.active48kMode = options.rom.length === 16384 || !!options.mode48k;
     this.rgba = new Uint8ClampedArray(this.width * this.height * 4);
     this.worker = new Worker(new URL("./machine.worker.ts", import.meta.url), {
@@ -261,16 +275,19 @@ export class WorkerMachine implements MachineLike {
       this.fail(new Error(event.message || "Emulator worker failed"));
     this.worker.onmessageerror = () =>
       this.fail(new Error("Emulator worker message could not be decoded"));
-    this.fire({
+    this.ready = this.request({
       type: "init",
+      model: this.model,
       rom: options.rom,
       mode48k: options.mode48k,
       rtcEnabled: options.rtcEnabled,
       preset: this.videoPreset,
       borderSampleOffset: this.borderSampleOffsetPreference,
+      lateInt: options.lateInt,
       turbo: this.cpu7,
       rawFrames: true,
-    });
+    }).then(() => {});
+    void this.ready.catch((error) => this.fail(error));
     document.addEventListener("visibilitychange", this.visibility);
     this.fire({ type: "visible", value: !document.hidden });
   }
@@ -334,6 +351,7 @@ export class WorkerMachine implements MachineLike {
     this.extendedMode = !!state.extendedMode;
     this.showTechnicalFields = state.showTechnicalFields;
     this.cpuLoad = state.cpuLoad;
+    this.contentionTStates = state.contentionTStates;
     this.active48kMode = state.active48kMode;
     this.memoryMapping = state.memoryMapping;
     this.tape.status = state.tape;
@@ -557,6 +575,9 @@ export class WorkerMachine implements MachineLike {
       this.fire({ type: "border", value });
     }
   }
+  setLateInt(value: boolean): void {
+    if (this.model === "lviv") this.fire({ type: "lateInt", value });
+  }
   setBorderSampleOffset(value: BorderSampleOffset): void {
     if (!isBorderSampleOffset(value))
       throw new RangeError("Invalid border colour delay");
@@ -576,12 +597,14 @@ export class WorkerMachine implements MachineLike {
     this.fire({ type: "mode48k", value });
   }
   setExtendedMode(value: boolean): void {
+    if (this.model === "lviv") return;
     this.fire({ type: "extendedMode", value });
   }
   setRtcEnabled(value: boolean): void {
     this.fire({ type: "rtcEnabled", value });
   }
   setTurbo(value: boolean): void {
+    if (this.model === "lviv") return;
     this.fire({ type: "turbo", value });
   }
   setReset(value: boolean): void {
@@ -590,6 +613,7 @@ export class WorkerMachine implements MachineLike {
     this.fire({ type: "reset", value });
   }
   setVideoPreset(preset: VideoPreset): void {
+    if (this.model === "lviv") return;
     this.epoch++;
     this.requestedPreset = preset;
     this.fire({ type: "video", preset });
@@ -619,6 +643,7 @@ export class WorkerMachine implements MachineLike {
     autoRun = true,
     dirty = false,
     drive: DiskDrive = 0,
+    metadata?: DiskMetadata,
   ): Promise<void> {
     if (autoRun) this.epoch++;
     await this.request({
@@ -629,6 +654,7 @@ export class WorkerMachine implements MachineLike {
       autoRun,
       dirty,
       drive,
+      metadata,
     });
   }
   async runDisk(index: number, drive: DiskDrive = 0): Promise<void> {

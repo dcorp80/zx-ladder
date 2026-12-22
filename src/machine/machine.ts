@@ -6,7 +6,11 @@ import {
   type StereoSink,
 } from "../audio/mixer";
 import { AyDevice } from "../devices/ay";
-import { BetaDisk, type DiskDrive } from "../devices/betaDisk";
+import {
+  BetaDisk,
+  type DiskDrive,
+  type DiskMetadata,
+} from "../devices/betaDisk";
 import { BorderDevice, type FeBatch } from "../devices/border";
 import { GlukRtc } from "../devices/glukRtc";
 import { KempstonDevice, type KempstonInput } from "../devices/kempston";
@@ -26,7 +30,6 @@ import {
   type BorderSampleOffset,
   isBorderSampleOffset,
   MAX_BORDER_SAMPLE_OFFSET_TICKS,
-  PENTAGON_VIDEO_PRESET,
   type VideoPreset,
   validateVideoPreset,
 } from "../devices/videoPresets";
@@ -37,6 +40,8 @@ import { TrdosService } from "../rom/trdos";
 import {
   CPU_LOAD_SAMPLE_FRAMES,
   MACHINE_CONFIG,
+  type MachineModel,
+  machinePreset,
   type RasterTiming,
   rasterTiming,
 } from "./config";
@@ -56,18 +61,21 @@ const UNDEFINED_MREQ_RD = 0x40,
   UNDEFINED_IORQ_WR = 0x80;
 
 export interface MachineOptions {
+  model?: MachineModel;
   rom: Uint8Array;
   cpu7?: boolean;
   mode48k?: boolean;
   rtcEnabled?: boolean;
   videoPreset?: VideoPreset;
   borderSampleOffset?: BorderSampleOffset;
+  lateInt?: boolean;
   devices?: readonly Device[];
   videoFactory?: (videoPreset: VideoPreset) => RasterVideo;
   showTechnicalFields?: boolean;
 }
 
 export class Machine implements ClockContext {
+  readonly model: MachineModel;
   readonly config: {
     readonly id: string;
     readonly label: string;
@@ -272,12 +280,16 @@ export class Machine implements ClockContext {
   }
   private turbo: boolean;
   private interruptPosition = 0;
+  private nextInterruptPosition = 0;
   private flashPosition = 0;
   private sampledInterrupt = false;
   private haltedSlots = 0;
   private loadSampleFrames = 0;
   /** Active fraction over the last completed sampling window, in percent. */
   cpuLoad: number | null = null;
+  /** T-states lost to clock holds in the last complete Lviv frame. */
+  contentionTStates: number | null = null;
+  private frameStartEdges = 0;
   private requestedTurbo: boolean;
   private mode48k: boolean;
   readonly deferredVideoConfiguration = true;
@@ -287,6 +299,7 @@ export class Machine implements ClockContext {
   private resetHeld = false;
   private resetHalfCycles = 0;
   private previousPins = 0;
+  private lvivClockHigh = false;
   private interruptRemaining = 0;
   private readonly extraDevices: readonly Device[];
   private readonly defaultVideoFactory: boolean;
@@ -304,7 +317,9 @@ export class Machine implements ClockContext {
     // Injected devices can observe reads or alter capture timing. Keep their
     // generic scheduling and read side effects even in the compact display.
     video.setReadSuppressionAllowed?.(
-      this.defaultVideoFactory && this.extraDevices.length === 0,
+      this.model === "pentagon" &&
+        this.defaultVideoFactory &&
+        this.extraDevices.length === 0,
     );
   }
   private clocks: {
@@ -314,7 +329,8 @@ export class Machine implements ClockContext {
   }[];
 
   constructor(options: MachineOptions) {
-    this.videoPreset = options.videoPreset ?? PENTAGON_VIDEO_PRESET;
+    this.model = options.model ?? "pentagon";
+    this.videoPreset = machinePreset(this.model, options.videoPreset);
     validateVideoPreset(this.videoPreset);
     this.borderSampleOffsetPreference = options.borderSampleOffset ?? "preset";
     if (!isBorderSampleOffset(this.borderSampleOffsetPreference))
@@ -327,9 +343,10 @@ export class Machine implements ClockContext {
       ((preset) =>
         new TimedVideo(preset, {
           flashPostprocessing: this.extraDevices.length === 0,
+          eff7: this.model === "pentagon",
         }));
     this.technicalFields = options.showTechnicalFields ?? true;
-    this.turbo = options.cpu7 ?? false;
+    this.turbo = this.model === "pentagon" && !!options.cpu7;
     this.requestedTurbo = this.turbo;
     this.mode48k = options.mode48k ?? false;
     this.memory = new BankedMemory(options.rom);
@@ -341,13 +358,20 @@ export class Machine implements ClockContext {
       () => this.elapsedTicks,
       (batch) => synth.process(batch),
     );
-    this.config = this.memory.expanded
-      ? {
-          ...MACHINE_CONFIG,
-          id: "uncontended-128k",
-          label: "128K · no contention",
-        }
-      : MACHINE_CONFIG;
+    this.config =
+      this.model === "lviv"
+        ? {
+            ...MACHINE_CONFIG,
+            id: "lviv",
+            label: this.memory.expanded ? "Lviv 128K" : "Lviv 48K",
+          }
+        : this.memory.expanded
+          ? {
+              ...MACHINE_CONFIG,
+              id: "uncontended-128k",
+              label: "128K · no contention",
+            }
+          : MACHINE_CONFIG;
     this.tapes = new TapeDeck(
       this.memory,
       this.keyboard,
@@ -387,7 +411,7 @@ export class Machine implements ClockContext {
     );
     this.video = this.videoFactory(this.videoPreset);
     this.configureVideo(this.video);
-    this.updateInterruptPosition();
+    this.updateInterruptPosition(options.lateInt);
     this.bus = this.createBus(this.video);
     this.clocks = this.bus.clocks.map((h) => ({
       divider: h.divider,
@@ -425,6 +449,7 @@ export class Machine implements ClockContext {
   }
   /** Finish the active raster first. Repeated selections replace the request. */
   setVideoPreset(preset: VideoPreset): void {
+    if (this.model === "lviv") return;
     validateVideoPreset(preset);
     this.flushAudio();
     if (this.framePosition !== 0) {
@@ -482,10 +507,15 @@ export class Machine implements ClockContext {
     }
     throw new Error("Video counter does not contain the requested trigger");
   }
-  private updateInterruptPosition(): void {
+  setLateInt(enabled: boolean): void {
+    if (this.model === "lviv") this.updateInterruptPosition(enabled);
+  }
+  private updateInterruptPosition(lateInt = false): void {
     const p = this.videoPreset;
-    const x = ((p.vAdvance - p.hOrigin + p.width / 2) % (p.width / 2)) * 2;
-    this.interruptPosition = this.positionForCounter(p.interruptLine, x);
+    // Lviv normally triggers at V advance (H=160). H=0 follows 64 T-states later.
+    const h = this.model === "lviv" && lateInt ? 0 : p.vAdvance;
+    const x = ((h - p.hOrigin + p.width / 2) % (p.width / 2)) * 2;
+    this.nextInterruptPosition = this.positionForCounter(p.interruptLine, x);
     this.flashPosition = this.positionForCounter(
       p.flashLine,
       this.video.advanceX,
@@ -502,7 +532,7 @@ export class Machine implements ClockContext {
     this.mode48k = enabled;
   }
   setTurbo(enabled: boolean): void {
-    this.requestedTurbo = enabled;
+    if (this.model === "pentagon") this.requestedTurbo = enabled;
   }
 
   /** A press asserts immediately; even a brief tap spans six CPU edges. */
@@ -559,8 +589,9 @@ export class Machine implements ClockContext {
     autoRun = true,
     dirty = false,
     drive: DiskDrive = 0,
+    metadata?: DiskMetadata,
   ): void {
-    this.dos.mount(bytes, id, name, autoRun, dirty, drive);
+    this.dos.mount(bytes, id, name, autoRun, dirty, drive, metadata);
   }
   ejectDisk(drive: DiskDrive = 0): void {
     this.disk.eject(drive);
@@ -643,6 +674,65 @@ export class Machine implements ClockContext {
     return byte;
   }
 
+  /** Only the first qualified read clocks M1 observers and service devices. */
+  private readCpu(
+    b: Z80Cpu["bus"],
+    address: number,
+    pins: number,
+    bus: CpuMemoryBus,
+  ): void {
+    const opcode = (pins & M1) !== 0;
+    if (opcode && this.nmi.discarding) {
+      this.nmi.discard();
+      this.service.suspend();
+      b.data = bus.readDiscardedM1(address);
+      return;
+    }
+    b.data =
+      opcode && this.nmi.pending
+        ? this.nmiFetch(address, bus)
+        : bus.readCpuMemory(address, opcode, this.cpu);
+    if (opcode && b.nHALT !== 0) this.interruptMode.observe(b.data);
+  }
+
+  private resolveLvivMemory(
+    b: Z80Cpu["bus"],
+    pins: number,
+    bus: CpuMemoryBus,
+  ): void {
+    if (!b.nRESET || !(pins & MREQ) || b.addr === undefined) return;
+    if (pins & RD) {
+      if ((this.previousPins & (MREQ | RD)) !== (MREQ | RD))
+        this.readCpu(b, b.addr, pins, bus);
+      // ROM and RAM drive every slot. The snapshot adapter supplies a
+      // single reply per strobe, retained on the data bus until RD ends.
+      else if (bus === this.bus) b.data = this.bus.readCpuLevel(b.addr);
+    } else if (pins & WR && b.data !== undefined) {
+      // The snapshot adapter counts stack pushes, not active WR slots.
+      if (bus === this.bus || (this.previousPins & (MREQ | WR)) !== (MREQ | WR))
+        bus.writeMemory(b.addr, b.data);
+    }
+  }
+
+  /** Sample the resolved bus at the slot boundary. The latch forces CLK
+   * high even when the divider falls. No CPU phase read or WAIT is needed. */
+  private clockLviv(b: Z80Cpu["bus"], slot: number, paper: boolean): void {
+    const address = b.addr;
+    // CLK is already high on odd slots, including F. Only an even
+    // slot before C can suppress a falling edge. Sample live MREQ last.
+    const high =
+      (slot & 1) !== 0 ||
+      (paper &&
+        slot < 0xc &&
+        address !== undefined &&
+        (address & 0x4000) !== 0 &&
+        (!(address & 0x8000) || (this.mcu.latch & 1) !== 0) &&
+        !(b.outputPins & MREQ));
+    if (this.lvivClockHigh === high) return;
+    this.lvivClockHigh = high;
+    this.cpuEdge(b);
+  }
+
   private flushAudio(): void {
     this.ay.flush();
     this.border.flush(this.elapsedTicks, this.consumeFe);
@@ -677,6 +767,7 @@ export class Machine implements ClockContext {
     bus: CpuMemoryBus,
     maskInterrupt: boolean,
   ): void {
+    const lviv = this.model === "lviv";
     const video = this.video;
     const service = this.service;
     const videoMemory = this.videoMemory;
@@ -687,6 +778,10 @@ export class Machine implements ClockContext {
       this.defaultVideoFactory && clocks.length === 1 ? clocks[0] : undefined;
     const { width, pixelsPerFrame } = this.videoPreset;
     const { hPositions, vPositions } = video;
+    // Latch once per raster so toggling between the two triggers cannot
+    // skip or duplicate INT, even when stepping a partial frame.
+    if (this.framePosition === 0)
+      this.interruptPosition = this.nextInterruptPosition;
     const interruptPosition = this.interruptPosition;
     const flashPosition = this.flashPosition;
     const start = this.framePosition;
@@ -726,34 +821,39 @@ export class Machine implements ClockContext {
             }
           }
 
-          const pins = b.outputPins;
-          this.samplePins(b, pins);
-          const request =
-            (pins & (MREQ | RFSH)) === MREQ &&
-            !(this.previousPins & (MREQ | UNDEFINED_MREQ_RD));
-          if (request && b.nRESET && b.addr !== undefined) {
-            if (pins & RD) {
-              const opcode = (pins & M1) !== 0;
-              if (opcode && this.nmi.discarding) {
-                this.nmi.discard();
-                service.suspend();
-                b.data = bus.readDiscardedM1(b.addr);
-              } else {
-                if (opcode && this.nmi.pending)
-                  b.data = this.nmiFetch(b.addr, bus);
-                else b.data = bus.readCpuMemory(b.addr, opcode, this.cpu);
-                if (opcode && b.nHALT !== 0) this.interruptMode.observe(b.data);
+          if (lviv) {
+            // Raw H=0 is x=128. Both the line and this offset are multiples
+            // of 16, so the slot phase survives arbitrary chunk boundaries.
+            const slot = position & 15;
+            const paper =
+              counters[Counter.h] < 128 && counters[Counter.v] < 192;
+            this.clockLviv(b, slot, paper);
+            const pins = b.outputPins;
+            this.samplePins(b, pins);
+            this.resolveLvivMemory(b, pins, bus);
+            this.previousPins = pins;
+            if (
+              paper &&
+              (slot === 5 || slot === 7 || slot === 9 || slot === 0xb)
+            )
+              video.fetch(videoMemory, symbolIndex, (slot & 2) !== 0);
+          } else {
+            const pins = b.outputPins;
+            this.samplePins(b, pins);
+            const request =
+              (pins & (MREQ | RFSH)) === MREQ &&
+              !(this.previousPins & (MREQ | UNDEFINED_MREQ_RD));
+            if (request && b.nRESET && b.addr !== undefined) {
+              if (pins & RD) this.readCpu(b, b.addr, pins, bus);
+              else if (b.data !== undefined) {
+                // Pentagon writes at MREQ assertion with RD inactive. WR follows
+                // one T-state later, after this memory slot has been granted.
+                bus.writeMemory(b.addr, b.data);
               }
-            } else if (b.data !== undefined) {
-              // Pentagon writes at MREQ assertion with RD inactive. WR follows
-              // one T-state later, after this memory slot has been granted.
-              bus.writeMemory(b.addr, b.data);
-            }
-            video.cpuAccess();
-          } else video.fetch(videoMemory, symbolIndex);
-
-          // Observe before the CPU edges: their request is serviced next slot.
-          this.previousPins = pins;
+              video.cpuAccess();
+            } else video.fetch(videoMemory, symbolIndex);
+            this.previousPins = pins;
+          }
           if (b.nHALT === 0) this.haltedSlots++;
           if (turbo) {
             this.cpuEdge(b);
@@ -768,10 +868,11 @@ export class Machine implements ClockContext {
             video.captureInterrupt(position, interrupt);
             this.sampledInterrupt = interrupt;
           }
-          this.cpuEdge(b);
-          // Both fixed dividers fall at the end of odd memory slots. Switching
-          // here preserves rising/falling alignment without inserting an edge.
-          if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
+          if (!lviv) {
+            this.cpuEdge(b);
+            // Both Pentagon dividers fall at the end of odd memory slots.
+            if ((this.elapsedTicks & 1) !== 0) this.turbo = this.requestedTurbo;
+          }
           if (symbolClock) symbolClockRemaining--;
           else for (const hook of clocks) hook.remaining--;
           if (this.interruptRemaining > 0) this.interruptRemaining--;
@@ -788,6 +889,15 @@ export class Machine implements ClockContext {
       if (position === pixelsPerFrame) {
         this.framePosition = 0;
         this.flashClocked = false;
+        if (lviv) {
+          // Slot zero on cold start has no edge, even with no contention.
+          const edges = counters[Counter.cpuEdges];
+          const available =
+            pixelsPerFrame - Number(counters[Counter.frames] === 0);
+          this.contentionTStates =
+            (available - (edges - this.frameStartEdges)) / 2;
+          this.frameStartEdges = edges;
+        }
         if (++this.loadSampleFrames === CPU_LOAD_SAMPLE_FRAMES) {
           this.cpuLoad =
             100 *
@@ -825,7 +935,7 @@ export class Machine implements ClockContext {
     this.advancePixels(this.videoPreset.pixelsPerFrame - this.framePosition);
   }
   setExtendedMode(value: boolean): void {
-    this.video.extendedMode = value;
+    if (this.model === "pentagon") this.video.extendedMode = value;
   }
   get extendedMode(): boolean {
     return !!this.video.extendedMode;

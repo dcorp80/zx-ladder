@@ -12,7 +12,15 @@ export const AppShell: Component = () => {
       </div>
       <div class="header-meta">
         <span title={`Build ${__BUILD_SHA__}`}>v{__APP_VERSION__}</span>
-        <span>{store.videoPreset().label}</span>
+        <span>
+          {store.machineModel() === "lviv"
+            ? store.lateInt()
+              ? "Lviv · Late INT"
+              : "Lviv"
+            : store.videoPreset().id === "lviv"
+              ? "Pentagon · Lviv raster"
+              : "Pentagon"}
+        </span>
         <span>{store.turbo() ? "7 MHz CPU" : "3.5 MHz CPU"}</span>
       </div>
     </header>

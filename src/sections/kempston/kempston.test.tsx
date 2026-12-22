@@ -7,7 +7,7 @@ import { createAppStore, StoreProvider } from "../../store";
 import { makeFakeLoop, makeFakeMachine } from "../../test/fakes";
 import { KempstonSection } from "./index";
 
-it("places mounted media before Files and Settings last, restores Cursor and persists only preferences", async () => {
+it("places Settings first, restores Cursor and persists only preferences", async () => {
   const store = await createAppStore({
     backend: new MemoryBackend(),
     loadBundledRom: async () => ({
@@ -27,6 +27,7 @@ it("places mounted media before Files and Settings last, restores Cursor and per
     expect(
       mounted.getAllByRole("heading", { level: 2 }).map((h) => h.textContent),
     ).toEqual([
+      "Settings",
       "Machine",
       "Video",
       "Keyboard",
@@ -36,7 +37,6 @@ it("places mounted media before Files and Settings last, restores Cursor and per
       "Snapshot",
       "Files",
       "Kempston",
-      "Settings",
     ]);
     expect(mounted.queryByLabelText("Enable gamepad")).toBeNull();
     expect(mounted.queryByLabelText("Gamepad", { exact: true })).toBeNull();

@@ -24,14 +24,17 @@ export function createTrd(): Uint8Array {
   bytes.fill(32, 0x8f5, 0x8fd); // Unnamed volume, padded with spaces.
   return bytes;
 }
-export function trdGeometry(bytes: Uint8Array): TrdGeometry {
+export function trdGeometry(
+  bytes: Uint8Array,
+  type = bytes[0x8e3],
+): TrdGeometry {
   const types: Record<number, TrdGeometry> = {
     22: { tracks: 80, sides: 2 },
     23: { tracks: 40, sides: 2 },
     24: { tracks: 80, sides: 1 },
     25: { tracks: 40, sides: 1 },
   };
-  const geometry = types[bytes[0x8e3]];
+  const geometry = types[type];
   if (
     !geometry ||
     bytes.length < 0x900 ||

@@ -26,6 +26,7 @@ export function makeFakeMachine(): MachineLike {
     framePosition: 0,
     cpu7: false,
     cpuLoad: null,
+    contentionTStates: null,
     hasFrame: false,
     setReset(_pressed: boolean) {},
     setVideoPreset(preset: VideoPreset) {

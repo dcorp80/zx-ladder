@@ -4,7 +4,7 @@ ZX Ladder emulates a 48K or 128K ZX Spectrum in the browser. It clocks the
 Z80 one half-cycle at a time and shares memory slots between the CPU and video
 circuitry. This lets programs change the screen, border and paging mid-frame.
 
-**[Run ZX Ladder](https://dcorp80.github.io/zx-ladder/)** · [What’s new in 0.11.0](CHANGELOG.md)
+**[Run ZX Ladder](https://dcorp80.github.io/zx-ladder/)** · [What’s new in 0.12.0](CHANGELOG.md)
 
 ## Getting started
 
@@ -15,6 +15,15 @@ circuitry. This lets programs change the screen, border and paging mid-frame.
    one from **Files**.
 3. Use **Pause** to stop and **Step frame** to finish the current frame.
    **Reset** preserves RAM. **Cold boot** clears it.
+
+Choose **Settings → Machine** to switch between **Pentagon 128 Turbo** and
+**Lviv 128**. A switch clears RAM, selects the matching video preset and
+leaves the machine paused. Lviv pauses its 3.5 MHz CPU clock for video contention.
+Pentagon supports both video presets, Turbo and 384×304 mode. Choosing the
+Lviv video preset on Pentagon changes raster timing only.
+
+On Lviv, **Contention** shows how many CPU T-states video took in the last
+complete frame, out of 69,888. **CPU load** measures time outside HALT.
 
 To start in 48K BASIC, select **48K mode** and press **Reset**. This selects
 ROM1 and locks paging. To return to 128K, clear the checkbox and reset.
@@ -44,8 +53,9 @@ triggers NMI and lets the ROM save the running program. It creates a disk in
 drive A if empty. If paused, press **Run** or **Step frame** to continue.
 
 **Download TRD** saves changes from the selected drive. Each drive works on
-its own copy, including when both use the same file. Unsaved changes are lost
-when you close the session.
+its own copy, including when both use the same file. Both drives keep unsaved
+changes across cold boots, machine switches and Spectrum ROM replacements.
+Download your changes before closing the session.
 
 ### Snapshots
 
@@ -74,6 +84,9 @@ Add that file to **Files** to keep it in the browser.
 A preset change starts on a frame boundary. If you pause mid-frame, the
 current frame finishes with the old timing when you step or resume.
 
+On Lviv, **Late INT** delays the interrupt by 64 T-states from the next
+frame. Try it if a border effect misses the picture in a 48K game.
+
 **Show technical fields** reveals sync, blanking and interrupt timing.
 **Border colour delay** shifts the border by up to 16 pixels in either
 direction. Leave it blank for the preset default. **384×304 mode** uses the
@@ -90,6 +103,9 @@ npm run lint
 npm test -- --run
 npm run build
 ```
+
+Set `VENOM_ARCHIVE` to a local ZIP containing the 48K `Venom.sna` to include
+the Lviv frame 94 timing and image checks.
 
 ## License and bundled firmware
 

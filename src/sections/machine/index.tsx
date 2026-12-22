@@ -1,4 +1,4 @@
-import type { Component } from "solid-js";
+import { type Component, Show } from "solid-js";
 import { CPU_LOAD_SAMPLE_FRAMES } from "../../machine/config";
 import { useStore } from "../../store";
 import { SectionFrame } from "../frame";
@@ -11,10 +11,16 @@ function hex(value: number, width: number): string {
 
 export const MachineSection: Component = () => {
   const store = useStore();
+  const contention = () => {
+    const lost = store.status().contentionTStates;
+    if (lost === null) return "—";
+    const available = store.videoPreset().pixelsPerFrame / 2;
+    return `${((100 * lost) / available).toFixed(2)}% · ${lost.toLocaleString()} T`;
+  };
   return (
     <SectionFrame
       title="Machine"
-      subtitle={`${store.status().active48kMode ? "48K" : "128K"} · no contention`}
+      subtitle={`${store.status().active48kMode ? "48K" : "128K"} · ${store.machineModel() === "lviv" ? "Lviv contention" : "no contention"}`}
       defaultFolded={false}
       actions={
         <>
@@ -80,6 +86,7 @@ export const MachineSection: Component = () => {
             <input
               type="checkbox"
               checked={store.turbo()}
+              disabled={store.machineModel() === "lviv"}
               title="Speed changes at the next shared falling clock edge"
               onChange={(event) => store.setTurbo(event.currentTarget.checked)}
             />
@@ -122,7 +129,7 @@ export const MachineSection: Component = () => {
             <dd>{store.status().ticks.toLocaleString()}</dd>
           </div>
           <div
-            title={`Emulated CPU activity: percentage of 7 MHz slots outside HALT averaged over ${CPU_LOAD_SAMPLE_FRAMES} frames; not host CPU usage.}`}
+            title={`Time outside HALT averaged over ${CPU_LOAD_SAMPLE_FRAMES} emulated frames.`}
           >
             <dt>CPU load</dt>
             <dd>
@@ -131,6 +138,12 @@ export const MachineSection: Component = () => {
                 : `${store.status().cpuLoad?.toFixed(1)}%`}
             </dd>
           </div>
+          <Show when={store.machineModel() === "lviv"}>
+            <div title="CPU T-states lost to memory contention in the last complete frame, including holds during HALT.">
+              <dt>Contention</dt>
+              <dd>{contention()}</dd>
+            </div>
+          </Show>
           <div>
             <dt>Position</dt>
             <dd>{store.status().framePosition.toLocaleString()}</dd>

@@ -2,7 +2,7 @@ import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { expect, it, vi } from "vitest";
 import { App } from "../../app";
 import { fileId } from "../../files/library";
-import { MemoryBackend } from "../../storage/memory";
+import { MemoryBackend } from "../../storage";
 import { createAppStore, StoreProvider } from "../../store";
 import { makeFakeLoop, makeFakeMachine } from "../../test/fakes";
 

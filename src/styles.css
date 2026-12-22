@@ -841,6 +841,24 @@ h1 {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+.file-row.is-modified {
+  margin-inline: -0.5rem;
+  padding-inline: 0.5rem;
+}
+.file-row.is-modified,
+.media-catalog tr.is-modified,
+.disk-drive.is-modified .media-name {
+  background: var(--warning-soft);
+  box-shadow: inset 3px 0 var(--warning);
+}
+.file-row.is-modified small {
+  opacity: 1;
+}
+.file-modified,
+.media-header-name.is-modified {
+  color: var(--warning);
+  font-weight: 600;
+}
 .media-actions {
   display: flex;
   flex-wrap: wrap;
@@ -866,6 +884,24 @@ h1 {
 .media-notice > :first-child {
   margin-top: 0;
 }
+.disk-change-dialog {
+  width: min(28rem, calc(100% - 2rem));
+  padding: 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--fg);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.disk-change-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.disk-change-dialog h3 {
+  margin: 0;
+}
+.disk-change-dialog .media-actions {
+  justify-content: flex-end;
+}
 .disk-drives {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -877,6 +913,12 @@ h1 {
 }
 .disk-drive {
   min-width: 0;
+}
+.disk-drive.is-modified {
+  border-color: var(--warning);
+}
+.disk-drive.is-modified .media-name {
+  padding-inline: 0.5rem;
 }
 .disk-drive-a {
   grid-area: a;

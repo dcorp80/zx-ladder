@@ -1,11 +1,12 @@
 import type { SoundSettings } from "../audio/mixer";
-import type { DiskDrive, DiskState } from "../devices/betaDisk";
+import type { DiskDrive, DiskMetadata, DiskState } from "../devices/betaDisk";
 import type { KempstonInput } from "../devices/kempston";
 import type { SpectrumKey } from "../devices/keyboard";
 import type { MemoryMapping } from "../devices/memory";
 import type { BorderSampleOffset, VideoPreset } from "../devices/videoPresets";
 import type { Snapshot } from "../files/snapshot";
 import type { TapeState } from "../files/tape";
+import type { MachineModel } from "../machine/config";
 
 export type KeyboardCommand =
   | { action: "press"; source: string; keys: readonly SpectrumKey[] }
@@ -20,11 +21,13 @@ export type Command =
   | { type: "sound"; settings: SoundSettings; sampleRate: number }
   | {
       type: "init";
+      model?: MachineModel;
       rom: Uint8Array;
       mode48k?: boolean;
       rtcEnabled?: boolean;
       preset: VideoPreset;
       borderSampleOffset?: BorderSampleOffset;
+      lateInt?: boolean;
       turbo: boolean;
       /** Transfer completed capture planes for main-thread RGBA expansion. */
       rawFrames?: boolean;
@@ -37,6 +40,7 @@ export type Command =
       type:
         | "border"
         | "technicalFields"
+        | "lateInt"
         | "extendedMode"
         | "turbo"
         | "mode48k"
@@ -65,6 +69,7 @@ export type Command =
       name: string;
       autoRun: boolean;
       dirty?: boolean;
+      metadata?: DiskMetadata;
       drive?: DiskDrive;
     }
   | { type: "diskRun"; index: number; drive?: DiskDrive }
@@ -99,6 +104,7 @@ export interface MachineState {
   extendedMode?: boolean;
   showTechnicalFields: boolean;
   cpuLoad: number | null;
+  contentionTStates: number | null;
   active48kMode: boolean;
   memoryMapping: MemoryMapping;
   tape: string;

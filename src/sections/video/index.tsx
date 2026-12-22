@@ -177,6 +177,7 @@ export const VideoSection: Component = () => {
             <span>Video preset</span>
             <select
               value={store.videoPreset().id}
+              disabled={store.machineModel() === "lviv"}
               onChange={(event) =>
                 store.setVideoPreset(event.currentTarget.value)
               }
@@ -186,6 +187,21 @@ export const VideoSection: Component = () => {
               ))}
             </select>
           </label>
+          {store.machineModel() === "lviv" && (
+            <label
+              class="setting-row setting-check"
+              title="At the next frame boundary, move INT from H=160 to H=0 on line 248."
+            >
+              <input
+                type="checkbox"
+                checked={store.lateInt()}
+                onChange={(event) =>
+                  store.setLateInt(event.currentTarget.checked)
+                }
+              />
+              <span>Late INT (+64 T-states)</span>
+            </label>
+          )}
           <label class="setting-row setting-check">
             <input
               type="checkbox"
@@ -217,6 +233,7 @@ export const VideoSection: Component = () => {
             <input
               type="checkbox"
               checked={!!store.status().extendedMode}
+              disabled={store.machineModel() === "lviv"}
               onChange={(event) =>
                 store.setExtendedMode(event.currentTarget.checked)
               }

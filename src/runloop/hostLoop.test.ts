@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-
+import {
+  LVIV_VIDEO_PRESET,
+  PENTAGON_VIDEO_PRESET,
+} from "../devices/videoPresets";
 import {
   createHostLoop,
   HOST_LOOP_MAX_CHUNK_PIXELS,
@@ -402,6 +405,41 @@ it("free-runs beyond the realtime debt cap within 16ms and switches back without
     loop.dispose();
   }
 });
+
+it.each([LVIV_VIDEO_PRESET, PENTAGON_VIDEO_PRESET])(
+  "paces a complete $label frame in whole eight-line chunks",
+  ({ pixelsPerFrame, width, height }) => {
+    const scheduler = makeScheduler();
+    const chunks: number[] = [];
+    let position = 0;
+    const loop = createHostLoop(
+      {
+        timing: { pixelHz: 7_000_000, pixelsPerFrame },
+        get framePosition() {
+          return position;
+        },
+        advancePixels(count) {
+          chunks.push(count);
+          position = (position + count) % pixelsPerFrame;
+          return Number(position === 0);
+        },
+      },
+      {
+        framePacing: true,
+        now: () => 0,
+        schedule: scheduler.schedule,
+        cancel: scheduler.cancel,
+      },
+    );
+    try {
+      loop.start();
+      scheduler.fireNext();
+      expect(chunks).toEqual(Array(height / 8).fill(width * 8));
+    } finally {
+      loop.dispose();
+    }
+  },
+);
 
 it("computes frames eagerly, waits for accumulated deadlines and resumes immediately when late", () => {
   let now = 0;

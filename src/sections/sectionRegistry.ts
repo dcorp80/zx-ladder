@@ -11,6 +11,7 @@ import type { SectionModule } from "./types";
 import { videoSection } from "./video";
 
 export const DEFAULT_SECTION_ORDER: SectionModule[] = [
+  settingsSection,
   machineSection,
   videoSection,
   keyboardSection,
@@ -20,7 +21,6 @@ export const DEFAULT_SECTION_ORDER: SectionModule[] = [
   snapshotSection,
   filesSection,
   kempstonSection,
-  settingsSection,
 ];
 
 const REGISTRY = new Map(

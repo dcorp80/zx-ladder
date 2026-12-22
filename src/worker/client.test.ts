@@ -9,7 +9,7 @@ import {
 } from "../devices/videoPresets";
 import { Counter } from "../machine/counters";
 import { createMachine } from "../machine/machine";
-import { MemoryBackend } from "../storage/memory";
+import { MemoryBackend } from "../storage";
 import { createAppStore } from "../store";
 import { basicTapFixture } from "../test/tape";
 import { diskFixture } from "../test/trd";
@@ -85,46 +85,119 @@ it("keeps drive B metadata, exports and disk actions independent through the wor
   }
 }, 15000);
 
-it("retains both mounted disks when the store recreates its worker machine", async () => {
-  vi.stubGlobal("Worker", LoopbackWorker);
-  const firmware = new Uint8Array(readFileSync("public/roms/48.rom"));
-  const store = await createAppStore({
-    backend: new MemoryBackend({
-      initial: { name: "48.rom", bytes: firmware },
-    }),
-  });
-  try {
-    const machine = store.machine() as WorkerMachine;
-    const a = diskFixture(),
-      b = diskFixture();
-    a[5000] = 35;
-    b[5000] = 69;
-    await machine.mountDisk(a, "a", "a.trd", false, true, 0);
-    await machine.mountDisk(b, "b", "b.scl", false, true, 1);
-    store.coldBoot();
-    // Await the cold-boot capture/restore protocol without running the CPU.
-    for (let i = 0; i < 100 && store.filesBusy(); i++) await Promise.resolve();
-    expect(store.filesBusy()).toBe(false);
-    const next = store.machine() as WorkerMachine;
-    expect(next).not.toBe(machine);
-    expect(next.diskStates?.map((d) => [d.id, d.dirty])).toEqual([
-      ["a", true],
-      ["b", true],
-    ]);
-    expect((await next.exportDisk(false, 0))[5000]).toBe(35);
-    expect((await next.exportDisk(false, 1))[5000]).toBe(69);
-    await store.importRom({
-      name: "other.rom",
-      arrayBuffer: async () => firmware.slice().buffer,
-    } as File);
-    const replacement = store.machine() as WorkerMachine;
-    expect(replacement).not.toBe(next);
-    expect(replacement.diskStates?.map((d) => d.id)).toEqual(["a", "b"]);
-    expect((await replacement.exportDisk(false, 1))[5000]).toBe(69);
-  } finally {
-    store.dispose();
-  }
-});
+it.each(["cold boot", "switch to Lviv"])(
+  "retains both mounted disks through a worker %s",
+  async (action) => {
+    vi.stubGlobal("Worker", LoopbackWorker);
+    const firmware = new Uint8Array(readFileSync("public/roms/48.rom"));
+    const store = await createAppStore({
+      backend: new MemoryBackend({
+        initial: { name: "48.rom", bytes: firmware },
+      }),
+    });
+    try {
+      const machine = store.machine() as WorkerMachine;
+      const a = diskFixture(),
+        b = diskFixture();
+      a[5000] = 35;
+      b[5000] = 69;
+      const writtenSectors = new Uint8Array(a.length / 256);
+      writtenSectors[16] = 1;
+      await machine.mountDisk(a, "a", "a.trd", false, true, 0, {
+        writtenSectors,
+      });
+      await machine.mountDisk(b, "b", "b.scl", false, true, 1);
+      store.run();
+      if (action === "cold boot") store.coldBoot();
+      else store.setMachineModel("lviv");
+      // Wait for the worker to finish transferring both drives.
+      for (let i = 0; i < 100 && store.filesBusy(); i++)
+        await Promise.resolve();
+      expect(store.filesBusy()).toBe(false);
+      const next = store.machine() as WorkerMachine;
+      expect(next).not.toBe(machine);
+      expect(next.model).toBe(action === "cold boot" ? "pentagon" : "lviv");
+      expect(store.isRunning()).toBe(action === "cold boot");
+      expect(store.screenScrollRequest()).toBe(0);
+      store.pause();
+      expect(next.diskStates?.map((d) => [d.id, d.dirty])).toEqual([
+        ["a", true],
+        ["b", true],
+      ]);
+      expect((await next.exportDisk(false, 0))[5000]).toBe(35);
+      expect((await next.exportDisk(false, 1))[5000]).toBe(69);
+      await store.importRom({
+        name: "other.rom",
+        arrayBuffer: async () => firmware.slice().buffer,
+      } as File);
+      const replacement = store.machine() as WorkerMachine;
+      expect(replacement).not.toBe(next);
+      expect(replacement.diskStates?.map((d) => d.id)).toEqual(["a", "b"]);
+      expect(replacement.diskStates?.[0].catalog[0].modified).toBe(true);
+      expect(replacement.diskStates?.[1].catalog[0].modified).toBeFalsy();
+      await replacement.exportDisk(true, 0);
+      expect(replacement.diskStates?.[0].catalog[0].modified).toBeFalsy();
+      expect(replacement.diskStates?.[0].writtenSectors).toBeUndefined();
+      expect((await replacement.exportDisk(false, 1))[5000]).toBe(69);
+    } finally {
+      store.dispose();
+    }
+  },
+);
+
+it.each(["init", "drive B"])(
+  "keeps the original worker and unsaved disks after a failed %s",
+  async (failure) => {
+    vi.stubGlobal("Worker", LoopbackWorker);
+    const store = await createAppStore({
+      backend: new MemoryBackend({
+        initial: {
+          name: "48.rom",
+          bytes: new Uint8Array(readFileSync("public/roms/48.rom")),
+        },
+      }),
+    });
+    const original = store.machine() as WorkerMachine;
+    try {
+      const bytes = diskFixture();
+      bytes[5000] = 37;
+      await original.mountDisk(bytes, "a", "a.trd", false, true, 0);
+      await original.mountDisk(bytes, "b", "b.trd", false, true, 1);
+      const post = LoopbackWorker.prototype.postMessage;
+      vi.spyOn(LoopbackWorker.prototype, "postMessage").mockImplementation(
+        function (this: LoopbackWorker, message, transfer) {
+          if ("command" in message) {
+            const c = message.command;
+            if (
+              failure === "init"
+                ? c.type === "init"
+                : c.type === "diskMount" && c.drive === 1
+            )
+              throw new Error("Replacement failed");
+          }
+          post.call(this, message, transfer);
+        },
+      );
+      store.setMachineModel("lviv");
+      for (let i = 0; i < 100 && store.filesBusy(); i++)
+        await Promise.resolve();
+      expect(store.error()).toContain("Replacement failed");
+      expect(store.machine()).toBe(original);
+      expect(store.machineModel()).toBe("pentagon");
+      expect(LoopbackWorker.instances.map((w) => w.terminated)).toEqual([
+        false,
+        true,
+      ]);
+      for (const drive of [0, 1] as const) {
+        expect(original.diskStates?.[drive].dirty).toBe(true);
+        expect((await original.exportDisk(false, drive))[5000]).toBe(37);
+      }
+    } finally {
+      vi.restoreAllMocks();
+      store.dispose();
+    }
+  },
+);
 
 it("roundtrips tape catalog and position without repeated catalog transfers or reset", async () => {
   vi.stubGlobal("Worker", LoopbackWorker);
@@ -766,5 +839,66 @@ it("prepares early without exposing future pixels and cancels pending frames on 
     render.mockRestore();
     m.dispose();
     vi.useRealTimers();
+  }
+});
+
+it("uses Lviv contention and fixed controls in the worker and renders its full capture", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const rom = new Uint8Array(32768);
+  rom.set([0x21, 0, 0x40, 0x34, 0x18, 0xfd]); // INC (HL) in slow RAM
+  const options = {
+    model: "lviv" as const,
+    rom,
+    cpu7: true,
+    videoPreset: PENTAGON_VIDEO_PRESET,
+  };
+  const worker = new WorkerMachine(options);
+  const direct = createMachine(options);
+  try {
+    worker.setTurbo(true);
+    worker.setExtendedMode(true);
+    worker.setVideoPreset(PENTAGON_VIDEO_PRESET);
+    await worker.stepPixels(LVIV_VIDEO_PRESET.pixelsPerFrame);
+    direct.advanceFrame();
+    expect(worker.videoPreset).toBe(LVIV_VIDEO_PRESET);
+    expect(worker.cpu7).toBe(false);
+    expect(worker.extendedMode).toBe(false);
+    expect(worker.counters[Counter.cpuEdges]).toBeLessThan(
+      LVIV_VIDEO_PRESET.pixelsPerFrame - 100,
+    );
+    expect(worker.counters).toEqual(direct.counters);
+    expect(worker.contentionTStates).toBe(direct.contentionTStates);
+    expect(
+      Buffer.from(worker.renderFrame()).equals(
+        Buffer.from(direct.renderFrame()),
+      ),
+    ).toBe(true);
+  } finally {
+    worker.dispose();
+  }
+});
+
+it("shows the Lviv INT pulse at the saved and live trigger positions through the worker", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const worker = new WorkerMachine({
+    rom: new Uint8Array(16384).fill(0x76),
+    model: "lviv",
+    lateInt: true,
+  });
+  const firstOrange = () => {
+    const rgba = worker.renderFrame();
+    for (let i = 0; i < rgba.length; i += 4)
+      if (rgba[i] === 255 && rgba[i + 1] === 96 && rgba[i + 2] === 0)
+        return i / 4;
+    return -1;
+  };
+  try {
+    await worker.stepPixels(LVIV_VIDEO_PRESET.pixelsPerFrame);
+    expect(firstOrange()).toBe(4 * 448 + 128);
+    worker.setLateInt(false);
+    await worker.stepPixels(LVIV_VIDEO_PRESET.pixelsPerFrame);
+    expect(firstOrange()).toBe(4 * 448);
+  } finally {
+    worker.dispose();
   }
 });

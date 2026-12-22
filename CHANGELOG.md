@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.12.0 — 2026-12-23
+
+### Added
+
+- Choose **Pentagon 128 Turbo** or **Lviv 128** in Settings. Switching machines
+  cold boots the board with its own video preset and leaves it paused.
+  Pentagon remembers its Turbo setting.
+- Lviv uses a fixed 448×312 raster, a gated 3.5 MHz CPU clock and contended
+  RAM. **Late INT** delays the interrupt by 64 T-states from the next frame.
+- The Lviv **Contention** meter reports the percentage and number of T-states
+  lost in the last complete frame. The header identifies the machine even
+  when Pentagon uses the Lviv raster.
+- Highlight disks with unsaved changes in **Files** and **TR-DOS**, even
+  for writes outside any file. The catalog highlights files whose sectors
+  were written. Downloading a drive's TRD clears its highlights.
+
+### Improved
+
+- Skip redundant clock checks on Lviv and avoid building Pentagon’s video
+  read tables for this board.
+- Use eight-scanline worker chunks (3,584 pixels) that divide both frame
+  lengths evenly.
+- Put **Settings** above **Machine** and keep the scroll position when
+  switching machines.
+
+### Fixed
+
+- Keep the original machine and unsaved disk changes if cold boot, board
+  switching or Spectrum ROM replacement fails during setup. Preserve the
+  mounted geometry even if a program has overwritten the TR-DOS system sector.
+- Show the unsaved disk prompt in a modal dialog so loading another image
+  from **Files** can’t leave controls disabled with the prompt offscreen.
+
 ## 0.11.0 — 2026-12-21
 
 ### Improved
