@@ -353,3 +353,49 @@ it("retains grown mode arrays across frame reuse and ignores stale tail entries"
     );
   }
 });
+
+it("fills border runs across hidden FE changes, duplicate times and partial symbols", () => {
+  const slots = 64;
+  const masks = new Uint8Array(slots).fill(BORDER);
+  masks.fill(SYNC, 0, 3);
+  masks.fill(BLANK, 12, 17);
+  masks.fill(0, 24, 40);
+  const events = createCaptureEvents(slots);
+  events.initialFe = 2;
+  const changes = [1, 3, 5, 5, 12, 14, 17, 26, 39, 43, 63];
+  const border = new Uint8Array(slots).fill(2);
+  const frame: CapturePlanes = {
+    pixels: new Uint8Array(8).fill(0x55),
+    attributes: new Uint8Array(8).fill(0x46),
+    extended: new Uint8Array(8),
+    interruptCount: 0,
+    interrupts: [],
+    border,
+    events,
+  };
+  for (let count = 0; count <= changes.length; count++) {
+    if (count) {
+      const i = count - 1;
+      events.feTimes[i] = changes[i];
+      events.feValues[i] = 0x10 | (count % 8);
+      border.fill(events.feValues[i], changes[i]);
+    }
+    events.feCount = count;
+    for (const showBorder of [true, false]) {
+      const expected = reference(
+        frame,
+        masks,
+        new Uint8ClampedArray(slots * 4),
+        showBorder,
+      );
+      expect(
+        renderCapturedFrame(
+          frame,
+          masks,
+          new Uint8ClampedArray(slots * 4),
+          showBorder,
+        ),
+      ).toEqual(expected);
+    }
+  }
+});

@@ -65,12 +65,33 @@ export function renderCapturedFrame(
     mode = events?.initialExtended ?? 0;
   let feIndex = 0,
     fe = events?.initialFe ?? 0;
+  // With an uninterrupted normal screen, only FE events can split a
+  // border span. Keep symbol decoding for mixed modes and dense captures.
+  const borderEvents =
+    events?.modeEvents &&
+    !events.initialExtended &&
+    !events.modeCount &&
+    !events.feDense
+      ? events
+      : undefined;
   for (const { start, end, kind } of rasterSpans(masks)) {
     if (kind === SYNC || kind === BLANK) {
       words.fill(palette[kind === SYNC ? 17 : 16], start, end);
       continue;
     }
     const borderSpan = showBorder && kind === BORDER;
+    if (borderSpan && borderEvents) {
+      const { feCount, feTimes, feValues } = borderEvents;
+      let c = start;
+      while (c < end) {
+        while (feIndex < feCount && feTimes[feIndex] <= c)
+          fe = feValues[feIndex++];
+        const until = feIndex < feCount ? Math.min(end, feTimes[feIndex]) : end;
+        words.fill(palette[fe & 7], c, until);
+        c = until;
+      }
+      continue;
+    }
     for (let c = start; c < end; ) {
       const symbol = c >>> 3;
       const stop = Math.min(end, (symbol + 1) * 8);

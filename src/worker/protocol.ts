@@ -79,10 +79,13 @@ export type ToWorker =
       presented?: boolean;
       bytes: Uint8Array | Uint8ClampedArray | Float32Array;
     };
+/** Catalogs are sent once per replacement. All other fields are live. */
+export type DriveUpdate = Omit<DiskState, "catalog"> & {
+  catalog?: DiskState["catalog"];
+};
 export interface MachineState {
   mouseAccessed?: boolean;
-  disk?: DiskState;
-  disks?: readonly [DiskState, DiskState];
+  disks: readonly [DriveUpdate, DriveUpdate];
   running?: boolean;
   frameCount: number;
   framePosition: number;
@@ -108,6 +111,8 @@ export type FromWorker =
   | { type: "state"; epoch: number; state: MachineState }
   | {
       type: "frame";
+      /** A paused command can deliver its acknowledgment with the frame. */
+      id?: number;
       epoch: number;
       bytes: Uint8ClampedArray;
       /** bytes holds packed capture planes when true; otherwise RGBA. */
@@ -125,6 +130,7 @@ export type FromWorker =
     }
   | {
       type: "reply";
+      epoch: number;
       id: number;
       state?: MachineState;
       memory?: Uint8Array;

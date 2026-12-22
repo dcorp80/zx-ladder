@@ -28,6 +28,7 @@ import type { MachineOptions } from "../machine/machine";
 import type { CreateStoreDeps, HostLoopLike, MachineLike } from "../store";
 import type {
   Command,
+  DriveUpdate,
   FromWorker,
   KeyboardCommand,
   MachineState,
@@ -102,6 +103,25 @@ class RemoteKeyboard extends KeyboardDevice {
       this.notify();
     }
   }
+}
+
+// Keep unchanged drive and catalog identities stable for Solid consumers.
+function mergeDrive(
+  previous: DiskState | undefined,
+  next: DriveUpdate,
+): DiskState {
+  if (!next.catalog && previous) {
+    if (
+      previous.id === next.id &&
+      previous.name === next.name &&
+      previous.dirty === next.dirty &&
+      previous.dosEnabled === next.dosEnabled &&
+      previous.romRequired === next.romRequired
+    )
+      return previous;
+    return { ...next, catalog: previous.catalog };
+  }
+  return { ...next, catalog: next.catalog ?? [] };
 }
 
 /** UI-side snapshot and command adapter. The CPU and RAM exist only in the worker. */
@@ -263,9 +283,7 @@ export class WorkerMachine implements MachineLike {
   private apply(state: MachineState): void {
     this.applyVideoPreset(state);
     this.mouseAccessed = state.mouseAccessed ?? false;
-    this.diskState = state.disk;
-    this.diskStates = state.disks;
-    if (state.disk?.romRequired) this.running = false;
+    if (this.diskState?.romRequired) this.running = false;
     this.frameCount = state.frameCount;
     this.framePosition = state.framePosition;
     this.counters.set(state.counters);
@@ -286,15 +304,26 @@ export class WorkerMachine implements MachineLike {
     // Every snapshot carries a delta exactly once, including command replies.
     if ("state" in message && message.state) {
       this.pendingTicks += message.state.tickDelta;
-      // Catalog deltas arrive in worker order, including snapshots whose video
-      // epoch is obsolete. Retain them so the next accepted frame can use them.
+      // Media deltas arrive in worker order, even across obsolete video epochs.
+      const [a, b] = message.state.disks;
+      const first = mergeDrive(this.diskStates?.[0], a);
+      const second = mergeDrive(this.diskStates?.[1], b);
+      if (first !== this.diskStates?.[0] || second !== this.diskStates?.[1]) {
+        this.diskStates = [first, second];
+        this.diskState = first;
+      }
       if (message.state.tapeState) {
         const { catalog, ...state } = message.state.tapeState;
-        this.tapeState = {
-          ...state,
-          catalog: catalog ?? this.tapeState.catalog,
-        };
-        this.tape.status = state.status;
+        const previous = this.tapeState;
+        if (
+          catalog ||
+          state.name !== previous.name ||
+          state.status !== previous.status ||
+          state.cursor !== previous.cursor
+        ) {
+          this.tapeState = { ...state, catalog: catalog ?? previous.catalog };
+          this.tape.status = state.status;
+        }
       }
     }
     if (message.type === "reply") {
@@ -302,13 +331,8 @@ export class WorkerMachine implements MachineLike {
       this.pending.delete(message.id);
       if (message.error) waiting?.reject(new Error(message.error));
       else {
-        if (message.state)
-          this.mouseAccessed = message.state.mouseAccessed ?? false;
-        if (message.state?.disk) {
-          this.diskState = message.state.disk;
-          this.diskStates = message.state.disks;
-          if (this.diskState.romRequired) this.running = false;
-        }
+        if (message.state && message.epoch === this.epoch)
+          this.apply(message.state);
         waiting?.resolve(message);
       }
       this.options?.onUpdate?.();
@@ -335,6 +359,12 @@ export class WorkerMachine implements MachineLike {
       return;
     }
     if (message.type === "frame") {
+      // A paused command still completed if a newer epoch superseded its pixels.
+      if (message.id !== undefined) {
+        const { id, epoch, state } = message;
+        this.pending.get(id)?.resolve({ type: "reply", id, epoch, state });
+        this.pending.delete(id);
+      }
       // A single step can cross the boundary and deliver a complete new frame.
       if (message.epoch === this.epoch) this.applyVideoPreset(message.state);
       let presented = false;
@@ -550,14 +580,10 @@ export class WorkerMachine implements MachineLike {
   /** Debugger-facing pause acknowledgment contains one coherent stopped state. */
   async pauseExecution(): Promise<MachineState> {
     this.running = false;
-    const epoch = ++this.epoch;
+    this.epoch++;
     const result = await this.request({ type: "run", value: false });
     if (!result.state)
       throw new Error("Worker did not acknowledge stopped state");
-    if (!this.disposed && !this.running && this.epoch === epoch) {
-      this.apply(result.state);
-      this.options?.onUpdate?.();
-    }
     return result.state;
   }
   async stepPixels(pixels: number): Promise<void> {

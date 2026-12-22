@@ -1,4 +1,5 @@
 import { PCM_BLOCK_FRAMES } from "../audio/mixer";
+import type { DiskDrive, DiskState } from "../devices/betaDisk";
 import {
   compactCaptureByteLength,
   compactCaptureCapacity,
@@ -60,17 +61,24 @@ export class WorkerEngine {
     ) => void,
   ) {}
   private tapeCatalog?: TapeState["catalog"];
+  private readonly diskCatalogs: DiskState["catalog"][] = [];
+  private driveUpdate(disk: DiskState, drive: DiskDrive) {
+    const { catalog, ...status } = disk;
+    if (catalog === this.diskCatalogs[drive]) return status;
+    this.diskCatalogs[drive] = catalog;
+    return disk;
+  }
   private state(): MachineState {
     const m = this.machine;
     if (!m) throw new Error("Worker machine is not initialized");
     const tape = m.tapeState;
+    const [a, b] = m.diskStates;
     const catalog =
       tape.catalog === this.tapeCatalog ? undefined : tape.catalog;
     this.tapeCatalog = tape.catalog;
     return {
       tapeState: { ...tape, catalog },
-      disk: m.diskState,
-      disks: m.diskStates,
+      disks: [this.driveUpdate(a, 0), this.driveUpdate(b, 1)],
       mouseAccessed: m.mouseAccessed,
       running: this.running,
       frameCount: m.frameCount,
@@ -91,14 +99,17 @@ export class WorkerEngine {
       fps: this.fps,
     };
   }
-  private update(force = false): void {
+  private update(id?: number): void {
     const m = this.machine;
     if (!m) return;
-    const now = performance.now();
-    if (!force && now - this.lastUpdate < 20) return;
-    this.lastUpdate = now;
+    if (id === undefined) {
+      const now = performance.now();
+      if (this.running && this.freeRun && now - this.lastUpdate < 20) return;
+      this.lastUpdate = now;
+    }
     const state = this.state();
     if (
+      (id === undefined || !this.running) &&
       !m.videoPresetPending &&
       m.hasFrame &&
       this.frameBuffer &&
@@ -126,6 +137,7 @@ export class WorkerEngine {
       this.send(
         {
           type: "frame",
+          id,
           epoch: this.epoch,
           bytes,
           raw: this.rawFrames,
@@ -134,13 +146,18 @@ export class WorkerEngine {
         },
         [bytes.buffer],
       );
-    } else this.send({ type: "state", epoch: this.epoch, state });
+    } else if (id !== undefined)
+      this.send({ type: "reply", epoch: this.epoch, id, state });
+    else this.send({ type: "state", epoch: this.epoch, state });
   }
   private makeLoop(): void {
     this.loop?.dispose();
     if (!this.machine) throw new Error("Worker machine is not initialized");
     const m = this.machine;
     const drive = {
+      get frameCount() {
+        return m.frameCount;
+      },
       get timing() {
         return m.timing;
       },
@@ -195,14 +212,14 @@ export class WorkerEngine {
       },
       // Paced updates occur only when a frame is due; do not apply the
       // free-run 20 ms throttle to Lviv's slightly shorter frame period.
-      onUpdate: () => this.update(!this.freeRun),
+      onUpdate: () => this.update(),
       onFps: (fps) => {
         this.fps = fps;
       },
       onError: (error) => {
         this.running = false;
         if (this.machine?.disk.romRequired) {
-          this.update(true);
+          this.update();
           return;
         }
         this.send({
@@ -228,7 +245,11 @@ export class WorkerEngine {
         )
           ? new Uint8ClampedArray(message.bytes.buffer)
           : new Uint8ClampedArray(length);
-        if (!this.running) this.update(true);
+        if (
+          !this.running &&
+          (this.dirty || this.lastFrame !== this.machine.frameCount)
+        )
+          this.update();
       } else if (this.audioBuffers.length < 32)
         this.audioBuffers.push(message.bytes as Float32Array);
       return;
@@ -243,12 +264,12 @@ export class WorkerEngine {
       ) {
         this.running = false;
         this.loop?.pause();
-        this.update(true);
-        this.send({ type: "reply", id: message.id, state: this.state() });
+        this.update(message.id);
         return;
       }
       this.send({
         type: "reply",
+        epoch: this.epoch,
         id: message.id,
         error: cause instanceof Error ? cause.message : String(cause),
       });
@@ -389,10 +410,14 @@ export class WorkerEngine {
           m.setDosRom(c.bytes);
           break;
         case "snapshotTake": {
-          const preset = m.videoPreset;
           const image = m.takeSnapshot();
-          if (m.videoPreset !== preset) this.update(true);
-          this.send({ type: "reply", id, state: this.state(), image });
+          this.send({
+            type: "reply",
+            epoch: this.epoch,
+            id,
+            state: this.state(),
+            image,
+          });
           return;
         }
         case "snapshotRun":
@@ -416,9 +441,16 @@ export class WorkerEngine {
           break;
         case "diskExport": {
           const memory = m.exportDisk(c.saved, c.drive);
-          this.send({ type: "reply", id, state: this.state(), memory }, [
-            memory.buffer,
-          ]);
+          this.send(
+            {
+              type: "reply",
+              epoch: this.epoch,
+              id,
+              state: this.state(),
+              memory,
+            },
+            [memory.buffer],
+          );
           return;
         }
         case "tapeMount":
@@ -448,15 +480,23 @@ export class WorkerEngine {
           const memory = new Uint8Array(c.length);
           for (let i = 0; i < c.length; i++)
             memory[i] = m.memory.read(c.address + i);
-          this.send({ type: "reply", id, state: this.state(), memory }, [
-            memory.buffer,
-          ]);
+          this.send(
+            {
+              type: "reply",
+              epoch: this.epoch,
+              id,
+              state: this.state(),
+              memory,
+            },
+            [memory.buffer],
+          );
           return;
         }
       }
     }
-    this.update(true);
-    this.send({ type: "reply", id, state: this.state() });
+    // A completed raster can be waiting for its deadline. Commands must
+    // acknowledge input immediately without releasing that frame early.
+    this.update(id);
   }
   dispose(): void {
     this.loop?.dispose();

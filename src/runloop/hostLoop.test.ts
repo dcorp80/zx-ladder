@@ -504,3 +504,62 @@ it("paces the next frame using the geometry selected at wrap", () => {
     loop.dispose();
   }
 });
+
+it("paces from the live raster after snapshot firmware advances between callbacks", () => {
+  let now = 0,
+    position = 0,
+    frames = 0;
+  const scheduler = makeScheduler();
+  const published: number[] = [];
+  const chunks: number[] = [];
+  const loop = createHostLoop(
+    {
+      timing: { pixelHz: 1000, pixelsPerFrame: 20 },
+      get framePosition() {
+        return position;
+      },
+      get frameCount() {
+        return frames;
+      },
+      advancePixels(count) {
+        chunks.push(count);
+        position += count;
+        if (position < 20) return 0;
+        position -= 20;
+        frames++;
+        return 1;
+      },
+    },
+    {
+      framePacing: true,
+      now: () => now,
+      schedule: scheduler.schedule,
+      cancel: scheduler.cancel,
+      onUpdate: () => published.push(frames),
+    },
+  );
+  try {
+    loop.start();
+    scheduler.fireNext();
+    position = 3;
+    now = 20;
+    scheduler.fireNext();
+    scheduler.fireNext();
+    expect(chunks).toEqual([20, 17]);
+    expect(position).toBe(0);
+    now = 40;
+    scheduler.fireNext();
+    // A transaction completes the next frame before its first scheduled chunk.
+    frames++;
+    position = 4;
+    scheduler.fireNext();
+    expect(chunks).toEqual([20, 17]);
+    now = 60;
+    scheduler.fireNext();
+    scheduler.fireNext();
+    expect(published).toEqual([1, 2, 3]);
+    expect(chunks).toEqual([20, 17, 16]);
+  } finally {
+    loop.dispose();
+  }
+});

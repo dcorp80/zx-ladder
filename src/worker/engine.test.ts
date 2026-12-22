@@ -15,6 +15,7 @@ import {
 } from "../devices/videoPresets";
 import { Counter } from "../machine/counters";
 import { createMachine } from "../machine/machine";
+import { diskFixture } from "../test/trd";
 import { WorkerEngine } from "./engine";
 import type { Command, FromWorker } from "./protocol";
 
@@ -26,11 +27,16 @@ function harness(rawFrames = false) {
     messages.push(structuredClone(message, { transfer }));
   });
   let id = 0;
-  const send = (command: Command, epoch = 0) => {
+  const send = (
+    command: Command,
+    epoch = 0,
+  ): Extract<FromWorker, { type: "reply" }> => {
     engine.receive({ id: ++id, epoch, command });
-    return messages.findLast(
-      (m) => m.type === "reply" && m.id === id,
-    ) as Extract<FromWorker, { type: "reply" }>;
+    const ack = messages.findLast((m) => "id" in m && m.id === id);
+    if (ack?.type === "frame")
+      return { type: "reply", id, epoch, state: ack.state };
+    if (ack?.type !== "reply") throw Error("Missing command acknowledgment");
+    return ack;
   };
   send({
     type: "init",
@@ -627,3 +633,80 @@ it.each([false, true])(
     }
   },
 );
+
+it("acknowledges input without releasing an eagerly computed frame before its deadline", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const h = harness(true);
+  try {
+    h.send({ type: "run", value: true });
+    vi.advanceTimersByTime(6);
+    const before = h.messages.length;
+    const pressed = h.send({
+      type: "keyboard",
+      input: { action: "press", source: "host", keys: ["A"] },
+    });
+    expect(h.messages).toHaveLength(before + 1);
+    expect(pressed.state?.keys).toEqual(["A"]);
+    expect(pressed.state?.frameCount).toBe(1);
+    vi.advanceTimersByTime(14);
+    expect(h.messages.filter((m) => m.type === "frame")).toHaveLength(0);
+    vi.advanceTimersByTime(2);
+    expect(h.messages.filter((m) => m.type === "frame")).toHaveLength(1);
+  } finally {
+    h.engine.dispose();
+  }
+});
+
+it("sends one acknowledgment per command, with changed drive catalogs only", () => {
+  const h = harness(true);
+  try {
+    expect(h.messages).toHaveLength(1);
+    const mount = h.send({
+      type: "diskMount",
+      drive: 1,
+      bytes: diskFixture(),
+      id: "b",
+      name: "b.trd",
+      autoRun: false,
+    });
+    expect(mount.state?.disks[0].catalog).toBeUndefined();
+    expect(mount.state?.disks[1].catalog?.length).toBeGreaterThan(0);
+    const step = h.send({ type: "step" });
+    expect(h.messages).toHaveLength(3);
+    const frame = h.messages.at(-1);
+    if (frame?.type !== "frame") throw Error("Expected step frame");
+    expect(frame.id).toBe(step.id);
+    expect(frame.state.disks.map((d) => d.catalog)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    h.engine.receive({ recycle: "frame", presented: true, bytes: frame.bytes });
+    expect(h.messages).toHaveLength(3);
+    const eject = h.send({ type: "diskEject", drive: 1 });
+    expect(eject.state?.disks[1].catalog).toEqual([]);
+    expect(h.messages).toHaveLength(4);
+  } finally {
+    h.engine.dispose();
+  }
+});
+
+it("returns to the raster boundary after snapshot firmware runs during the deadline wait", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const h = harness(true);
+  try {
+    h.send({ type: "run", value: true });
+    vi.advanceTimersByTime(6);
+    const captured = h.send({ type: "snapshotTake" });
+    expect(captured.error).toBeUndefined();
+    expect(captured.image).toBeDefined();
+    expect(captured.state?.framePosition).toBeGreaterThan(0);
+    expect(h.messages.some((m) => m.type === "frame")).toBe(false);
+    vi.advanceTimersByTime(21);
+    const next = h.send({ type: "inspect", address: 0, length: 0 });
+    expect(next.state?.frameCount).toBe(2);
+    expect(next.state?.framePosition).toBe(0);
+    expect(h.ticks()).toBe(2 * PENTAGON_VIDEO_PRESET.pixelsPerFrame);
+  } finally {
+    h.engine.dispose();
+  }
+});

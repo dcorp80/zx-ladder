@@ -170,7 +170,8 @@ export function createHostLoop(
   let nextToken = 0;
   let frameDeadline: number | undefined;
   let frameReady = false;
-  let pacedPosition = machine.framePosition ?? 0;
+  // Snapshot firmware can clock the machine between scheduled chunks.
+  let pacedFrame = machine.frameCount;
   let sampledFrames = 0;
   let sampleStart = 0;
 
@@ -256,18 +257,16 @@ export function createHostLoop(
       const chunk = freeRun
         ? HOST_LOOP_MAX_CHUNK_PIXELS
         : options.framePacing
-          ? Math.min(HOST_LOOP_MAX_CHUNK_PIXELS, pixelsPerFrame - pacedPosition)
+          ? Math.min(
+              HOST_LOOP_MAX_CHUNK_PIXELS,
+              pixelsPerFrame - (machine.framePosition ?? 0),
+            )
           : Math.min(HOST_LOOP_MAX_CHUNK_PIXELS, Math.floor(pixelDebt));
       if (chunk < 1) break;
 
-      sampledFrames += machine.advancePixels(chunk);
-      if (!freeRun && options.framePacing) {
-        pacedPosition += chunk;
-        if (pacedPosition === pixelsPerFrame) {
-          pacedPosition = 0;
-          frameReady = true;
-        }
-      }
+      const completed = machine.advancePixels(chunk);
+      sampledFrames += completed;
+      if (!freeRun && options.framePacing && completed > 0) frameReady = true;
       if (!freeRun) pixelDebt = Math.max(0, pixelDebt - chunk);
       chunks += 1;
 
@@ -317,10 +316,14 @@ export function createHostLoop(
 
     const paced = options.framePacing && !freeRun;
     if (paced && frameDeadline === undefined) {
-      pacedPosition = machine.framePosition ?? 0;
+      pacedFrame = machine.frameCount;
       frameDeadline =
-        callbackTime + ((pixelsPerFrame - pacedPosition) * 1000) / pixelHz;
+        callbackTime +
+        ((pixelsPerFrame - (machine.framePosition ?? 0)) * 1000) / pixelHz;
     }
+    // An external transaction may itself have crossed the next wrap.
+    if (paced && !frameReady && machine.frameCount !== pacedFrame)
+      frameReady = true;
     try {
       advanceDuePixels();
       if (
@@ -333,6 +336,7 @@ export function createHostLoop(
       if (paced) {
         const frameMs = (machine.timing.pixelsPerFrame * 1000) / pixelHz;
         frameReady = false;
+        pacedFrame = machine.frameCount;
         frameDeadline = Math.max(
           (frameDeadline ?? callbackTime) + frameMs,
           readTime() - frameMs * maxDebtFrames,
@@ -435,7 +439,8 @@ export function createHostLoop(
       frameReady = false;
       resetFps();
 
-      if (!notifyUpdate()) return;
+      // In worker mode lifecycle commands have their own acknowledgments.
+      if (!options.framePacing && !notifyUpdate()) return;
       if (!hidden) scheduleNext();
     },
 
@@ -448,7 +453,7 @@ export function createHostLoop(
       frameDeadline = undefined;
       frameReady = false;
       resetFps();
-      notifyUpdate();
+      if (!options.framePacing) notifyUpdate();
     },
 
     dispose(): void {

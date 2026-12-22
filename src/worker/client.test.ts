@@ -23,18 +23,10 @@ class LoopbackWorker {
   onerror: ((event: ErrorEvent) => void) | null = null;
   onmessageerror: (() => void) | null = null;
   terminated = false;
-  suppressSnapshots = false;
   private engine = new WorkerEngine((message, transfer = []) => {
     const data = structuredClone(message, { transfer });
     queueMicrotask(() => {
-      if (
-        !this.terminated &&
-        !(
-          this.suppressSnapshots &&
-          (data.type === "state" || data.type === "frame")
-        )
-      )
-        this.onmessage?.({ data } as MessageEvent);
+      if (!this.terminated) this.onmessage?.({ data } as MessageEvent);
     });
   });
   constructor() {
@@ -303,25 +295,23 @@ it("keeps the active geometry while paused and accepts a new frame in one step",
   }
 });
 
-it("publishes the acknowledged stopped snapshot even when presentation snapshots are unavailable", async () => {
+it("acknowledges stale steps but only publishes the current pause state", async () => {
   vi.stubGlobal("Worker", LoopbackWorker);
-  const machine = new WorkerMachine({
-    rom: Uint8Array.from({ length: 16384 }, (_, i) => (i === 0 ? 0x76 : 0)),
-  });
-  const onUpdate = vi.fn();
-  machine.createLoop({ onUpdate });
+  const machine = new WorkerMachine({ rom: new Uint8Array(16384) });
+  const positions: number[] = [];
+  machine.createLoop({ onUpdate: () => positions.push(machine.framePosition) });
   try {
     await machine.inspectMemory(0, 0);
-    const worker = LoopbackWorker.instances.at(-1);
-    if (!worker) throw new Error("Expected worker");
-    worker.suppressSnapshots = true;
-    await machine.stepPixels(123);
-    expect(machine.framePosition).toBe(0);
-    const stopped = await machine.pauseExecution();
-    expect(machine.framePosition).toBe(123);
+    positions.length = 0;
+    const first = machine.stepPixels(123);
+    const second = machine.stepPixels(321);
+    const paused = machine.pauseExecution();
+    await Promise.all([first, second]);
+    const stopped = await paused;
+    expect(positions).toEqual([0, 0, 444]);
+    expect(machine.takeElapsedTicks()).toBe(444);
     expect(machine.cpu.regs.pc).toBe(stopped.pc);
     expect([...machine.counters]).toEqual(stopped.counters);
-    expect(onUpdate).toHaveBeenCalled();
   } finally {
     machine.dispose();
   }
@@ -679,6 +669,31 @@ it("takes and reruns a snapshot through the worker without consuming its RAM pag
     await machine.runSnapshot(s);
     await machine.runSnapshot(s);
     expect((await machine.inspectMemory(0x802a, 1))[0]).toBe(123);
+  } finally {
+    machine.dispose();
+  }
+});
+
+it("retains drive catalogs across stale acknowledgments and reuses unchanged UI state", async () => {
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const machine = new WorkerMachine({ rom: new Uint8Array(16384) });
+  try {
+    const mounted = machine.mountDisk(diskFixture(), "a", "a.trd", false, true);
+    machine.setShowBorder(false);
+    await mounted;
+    await machine.inspectMemory(0, 0);
+    const drives = machine.diskStates;
+    const tape = machine.tapeState;
+    expect(drives?.[0].catalog.length).toBeGreaterThan(0);
+    await machine.stepPixels(123);
+    expect(machine.diskStates).toBe(drives);
+    expect(machine.tapeState).toBe(tape);
+    await machine.exportDisk(true, 0);
+    expect(machine.diskState?.dirty).toBe(false);
+    expect(machine.diskState?.catalog).toBe(drives?.[0].catalog);
+    expect(machine.diskStates?.[1]).toBe(drives?.[1]);
+    await machine.ejectDisk(0);
+    expect(machine.diskState?.catalog).toEqual([]);
   } finally {
     machine.dispose();
   }
