@@ -109,6 +109,14 @@ export interface MachineState {
 }
 export type FromWorker =
   | { type: "state"; epoch: number; state: MachineState }
+  /** A complete compact capture. State and permission to present follow separately. */
+  | {
+      type: "prepare";
+      epoch: number;
+      frameCount: number;
+      bytes: Uint8ClampedArray;
+    }
+  | { type: "present"; epoch: number; state: MachineState }
   | {
       type: "frame";
       /** A paused command can deliver its acknowledgment with the frame. */

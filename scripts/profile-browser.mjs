@@ -48,7 +48,8 @@ try {
               window.measure.state = data.state;
               window.measure.ticks += data.state.tickDelta;
             }
-            if (data.type === "frame") window.measure.messages++;
+            if (data.type === "frame" || data.type === "present")
+              window.measure.messages++;
             if (data.type === "audio") window.measure.audio++;
           });
         }

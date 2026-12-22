@@ -124,6 +124,36 @@ function mergeDrive(
   return { ...next, catalog: next.catalog ?? [] };
 }
 
+/** Retain the raw capture for repaints after the transfer buffer returns. */
+class CaptureSlot {
+  private bytes?: Uint8ClampedArray;
+  private compact = false;
+  planes?: CaptureViews;
+
+  load(packet: Uint8ClampedArray, slots: number, compact: boolean) {
+    if (
+      !this.bytes ||
+      !this.planes ||
+      this.compact !== compact ||
+      (compact
+        ? this.bytes.length < packet.length
+        : this.bytes.length !== packet.length)
+    ) {
+      this.bytes = new Uint8ClampedArray(
+        compact ? packet.buffer.byteLength : packet.length,
+      );
+      this.planes = (compact ? compactCaptureViews : captureViews)(
+        this.bytes,
+        slots,
+      );
+      this.compact = compact;
+    }
+    this.bytes.set(packet);
+    this.planes.refresh(compact ? packet.length : undefined);
+    return this.planes;
+  }
+}
+
 /** UI-side snapshot and command adapter. The CPU and RAM exist only in the worker. */
 export class WorkerMachine implements MachineLike {
   readonly deferredVideoConfiguration = true;
@@ -151,9 +181,11 @@ export class WorkerMachine implements MachineLike {
   private freeRun = false;
   private border = true;
   private rgba: Uint8ClampedArray;
-  private capture?: Uint8ClampedArray;
-  private captureCompact = false;
-  private capturedPlanes?: CaptureViews;
+  private front = new CaptureSlot();
+  private back = new CaptureSlot();
+  private stagedRgba?: Uint8ClampedArray;
+  private staged?: Extract<FromWorker, { type: "prepare" }>;
+  private cachedBorder?: boolean;
   private masks?: number[];
   private readonly visibility = () => {
     this.epoch++;
@@ -251,6 +283,13 @@ export class WorkerMachine implements MachineLike {
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
+        // Return a cancelled transfer before requesting the new epoch so
+        // a pause or single step can immediately supply its final frame.
+        if (
+          this.staged &&
+          (this.staged.epoch !== this.epoch || command.type === "step")
+        )
+          this.releaseStaged(false);
         this.worker.postMessage({ id, epoch: this.epoch, command });
       } catch (error) {
         this.pending.delete(id);
@@ -274,8 +313,11 @@ export class WorkerMachine implements MachineLike {
     if (!this.requestedPreset || state.videoPresetPending) return;
     this.videoPreset = this.requestedPreset;
     this.requestedPreset = undefined;
-    this.capture = undefined;
-    this.capturedPlanes = undefined;
+    this.front = new CaptureSlot();
+    this.back = new CaptureSlot();
+    this.releaseStaged(false);
+    this.stagedRgba = undefined;
+    this.cachedBorder = undefined;
     this.masks = undefined;
     this.hasFrame = false;
     this.rgba = new Uint8ClampedArray(this.width * this.height * 4);
@@ -298,12 +340,59 @@ export class WorkerMachine implements MachineLike {
     this.keyboard.update(state);
     this.options?.onFps?.(state.fps);
   }
+  // Hold the single transferable until the matching deadline or cancellation.
+  // This bounds the queue even if the UI thread falls behind.
+  private releaseStaged(presented: boolean): void {
+    if (!this.staged) return;
+    const { bytes } = this.staged;
+    this.staged = undefined;
+    this.worker.postMessage({ recycle: "frame", bytes, presented }, [
+      bytes.buffer,
+    ]);
+  }
+
+  private prepare(message: Extract<FromWorker, { type: "prepare" }>): void {
+    this.staged = message;
+    if (message.epoch !== this.epoch) {
+      this.releaseStaged(false);
+      return;
+    }
+    try {
+      const frame = this.back.load(
+        message.bytes,
+        this.timing.pixelsPerFrame,
+        true,
+      );
+      // A repaint during the wait must still read the last published capture.
+      this.cachedBorder = undefined;
+      this.masks ??= createRasterMasks(this.videoPreset);
+      this.stagedRgba ??= new Uint8ClampedArray(this.rgba.length);
+      renderCapturedFrame(
+        frame,
+        this.masks,
+        this.stagedRgba,
+        this.showTechnicalFields ? this.border : true,
+        this.showTechnicalFields,
+      );
+    } catch (error) {
+      // A failed decode must not strand the only display transfer.
+      this.releaseStaged(false);
+      throw error;
+    }
+  }
+
   private receive(message: FromWorker): void {
     if (this.disposed) return;
+    if (message.type === "prepare") {
+      this.prepare(message);
+      return;
+    }
     // Execution belongs to this machine even if its presentation epoch is old.
     // Every snapshot carries a delta exactly once, including command replies.
     if ("state" in message && message.state) {
       this.pendingTicks += message.state.tickDelta;
+      if (this.staged && message.state.frameCount !== this.staged.frameCount)
+        this.releaseStaged(false);
       // Media deltas arrive in worker order, even across obsolete video epochs.
       const [a, b] = message.state.disks;
       const first = mergeDrive(this.diskStates?.[0], a);
@@ -381,33 +470,18 @@ export class WorkerMachine implements MachineLike {
                 : this.rgba.length))
         )
           return;
-        presented = true;
+        this.cachedBorder = undefined;
         if (message.raw) {
-          const compact = !!message.compact;
-          if (
-            !this.capture ||
-            this.captureCompact !== compact ||
-            (compact
-              ? this.capture.length < message.bytes.length
-              : this.capture.length !== message.bytes.length)
-          ) {
-            this.capture = new Uint8ClampedArray(
-              compact ? message.bytes.buffer.byteLength : message.bytes.length,
-            );
-            this.capturedPlanes = (
-              compact ? compactCaptureViews : captureViews
-            )(this.capture, this.timing.pixelsPerFrame);
-            this.captureCompact = compact;
-          }
-          this.capture.set(message.bytes);
-          this.capturedPlanes?.refresh(
-            compact ? message.bytes.length : undefined,
+          this.front.load(
+            message.bytes,
+            this.timing.pixelsPerFrame,
+            !!message.compact,
           );
         } else {
-          this.capture = undefined;
-          this.capturedPlanes = undefined;
+          this.front.planes = undefined;
           this.rgba.set(message.bytes);
         }
+        presented = true;
         this.hasFrame = true;
         this.presentationVersion++;
         this.apply(message.state);
@@ -419,10 +493,24 @@ export class WorkerMachine implements MachineLike {
           [message.bytes.buffer],
         );
       }
-    } else if (message.epoch === this.epoch) {
-      this.apply(message.state);
+    } else {
+      if (message.epoch === this.epoch) {
+        this.apply(message.state);
+        if (
+          message.type === "present" &&
+          this.staged?.frameCount === message.state.frameCount
+        ) {
+          const previous = this.front;
+          this.front = this.back;
+          this.back = previous;
+          this.releaseStaged(true);
+          this.cachedBorder = this.showTechnicalFields ? this.border : true;
+          this.hasFrame = true;
+          this.presentationVersion++;
+        }
+      }
       this.options?.onUpdate?.();
-    } else this.options?.onUpdate?.();
+    }
   }
   createLoop(options: LoopOptions): HostLoopLike {
     this.options = options;
@@ -478,6 +566,7 @@ export class WorkerMachine implements MachineLike {
   }
   setShowTechnicalFields(value: boolean): void {
     if (value !== this.showTechnicalFields) {
+      this.cachedBorder = undefined;
       this.showTechnicalFields = value;
       this.epoch++;
       this.fire({ type: "technicalFields", value });
@@ -596,13 +685,18 @@ export class WorkerMachine implements MachineLike {
     return result.memory;
   }
   renderFrame(showBorder = this.border, target = this.rgba): Uint8ClampedArray {
-    if (this.capturedPlanes) {
+    const border = this.showTechnicalFields ? showBorder : true;
+    if (this.stagedRgba && this.cachedBorder === border) {
+      target.set(this.stagedRgba);
+      return target;
+    }
+    if (this.front.planes) {
       this.masks ??= createRasterMasks(this.videoPreset);
       return renderCapturedFrame(
-        this.capturedPlanes,
+        this.front.planes,
         this.masks,
         target,
-        this.showTechnicalFields ? showBorder : true,
+        border,
         this.showTechnicalFields,
       );
     }

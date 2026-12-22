@@ -47,6 +47,8 @@ export type HostCancel = (handle: HostFrameHandle) => void;
 export interface HostLoopOptions {
   /** Worker mode: compute a frame eagerly, publish at its accumulated deadline. */
   framePacing?: boolean;
+  /** Once per early completion, before waiting for the presentation deadline. */
+  onFrameReady?: (prepareBefore: number) => void;
   onUpdate?: () => void;
   /** Completed emulator frames per wall-clock second; null while unsampled. */
   onFps?: (fps: number | null) => void;
@@ -321,11 +323,18 @@ export function createHostLoop(
         callbackTime +
         ((pixelsPerFrame - (machine.framePosition ?? 0)) * 1000) / pixelHz;
     }
+    const waiting = frameReady;
     // An external transaction may itself have crossed the next wrap.
     if (paced && !frameReady && machine.frameCount !== pacedFrame)
       frameReady = true;
     try {
       advanceDuePixels();
+      // Near the deadline a single immediate transfer costs less than two
+      // messages. Never retry preparation in the early-wake polling loop.
+      if (paced && !waiting && frameReady && frameDeadline !== undefined) {
+        const cutoff = frameDeadline - FRAME_DEADLINE_EARLY_WAKE_MS;
+        if (readTime() < cutoff) options.onFrameReady?.(cutoff);
+      }
       if (
         paced &&
         (!frameReady || readTime() < (frameDeadline ?? callbackTime))

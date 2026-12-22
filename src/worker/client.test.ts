@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import * as compactCapture from "../devices/compactCapture";
+import * as renderer from "../devices/frameRenderer";
 import { createRasterMasks } from "../devices/frameRenderer";
 import {
   LVIV_VIDEO_PRESET,
@@ -696,5 +697,74 @@ it("retains drive catalogs across stale acknowledgments and reuses unchanged UI 
     expect(machine.diskState?.catalog).toEqual([]);
   } finally {
     machine.dispose();
+  }
+});
+
+it("prepares early without exposing future pixels and cancels pending frames on pause and resize", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  vi.stubGlobal(
+    "MessageChannel",
+    class {
+      port1 = {
+        onmessage: undefined as undefined | ((event: { data: number }) => void),
+        close() {},
+      };
+      port2 = {
+        postMessage: (data: number) =>
+          setTimeout(() => this.port1.onmessage?.({ data }), 0),
+        close() {},
+      };
+    },
+  );
+  vi.stubGlobal("Worker", LoopbackWorker);
+  const rom = new Uint8Array(16384);
+  // Change the border continuously so consecutive captures differ.
+  rom.set([0x3c, 0xd3, 0xfe, 0x18, 0xfb]);
+  const m = new WorkerMachine({ rom });
+  const direct = createMachine({ rom });
+  const loop = m.createLoop({});
+  const render = vi.spyOn(renderer, "renderCapturedFrame");
+  try {
+    await m.inspectMemory(0, 0);
+    loop.start();
+    await vi.advanceTimersByTimeAsync(6);
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(m.hasFrame).toBe(false);
+    expect(m.presentationVersion).toBe(0);
+    expect(m.takeElapsedTicks()).toBe(0);
+    m.keyboard.press("a", "A");
+    await m.inspectMemory(0, 0);
+    expect(m.hasFrame).toBe(false);
+    await vi.advanceTimersByTimeAsync(15);
+    direct.advanceFrame();
+    expect(m.presentationVersion).toBe(1);
+    const first = m.renderFrame().slice();
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(direct.renderFrame());
+    await vi.advanceTimersByTimeAsync(7);
+    expect(m.presentationVersion).toBe(1);
+    expect(m.renderFrame()).toEqual(first);
+    expect(m.renderFrame(false)).toEqual(direct.renderFrame(false));
+    await m.pauseExecution();
+    direct.advanceFrame();
+    expect(m.presentationVersion).toBe(2);
+    expect(m.renderFrame()).toEqual(direct.renderFrame());
+    expect(m.renderFrame().some((v, i) => v !== first[i])).toBe(true);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(m.presentationVersion).toBe(2);
+    loop.start();
+    await vi.advanceTimersByTimeAsync(6);
+    m.setVideoPreset(LVIV_VIDEO_PRESET);
+    await m.inspectMemory(0, 0);
+    expect(m.hasFrame).toBe(false);
+    await vi.advanceTimersByTimeAsync(18);
+    expect(m.presentationVersion).toBe(2);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(m.presentationVersion).toBe(3);
+    expect(m.renderFrame().length).toBe(LVIV_VIDEO_PRESET.pixelsPerFrame * 4);
+  } finally {
+    render.mockRestore();
+    m.dispose();
+    vi.useRealTimers();
   }
 });

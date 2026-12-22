@@ -41,6 +41,8 @@ export class WorkerEngine {
   private fps: number | null = null;
   private lastUpdate = 0;
   private lastFrame = -1;
+  private preparedFrame = -1;
+  private prepareBefore = 0;
   private dirty = true;
   private frameBuffer?: Uint8ClampedArray;
   private taskChannel?: MessageChannel;
@@ -99,15 +101,66 @@ export class WorkerEngine {
       fps: this.fps,
     };
   }
+  private takeFrame(m: Machine, bytes: Uint8ClampedArray) {
+    if (this.rawFrames) {
+      const capture = m.video.rawCompleted ?? m.video.completed;
+      const length = compactCaptureByteLength(capture);
+      if (bytes.length < length)
+        bytes = new Uint8ClampedArray(
+          Math.max(length, Math.ceil(bytes.length * 1.5)),
+        );
+      bytes = bytes.subarray(0, length);
+      copyCompactCapture(capture, bytes);
+    } else {
+      // The preset may have switched while this buffer was waiting.
+      if (bytes.length !== this.frameBytes())
+        bytes = new Uint8ClampedArray(this.frameBytes());
+      bytes.set(m.renderFrame(this.border));
+    }
+    this.frameBuffer = undefined;
+    return bytes;
+  }
+
+  private prepareFrame(cutoff: number): void {
+    const m = this.machine;
+    if (!m || !this.rawFrames || !m.hasFrame || m.videoPresetPending) return;
+    // The next raster can finish in one batch before the previous transfer
+    // returns. Retry on recycle, while the same preparation window is open.
+    if (!this.frameBuffer) {
+      this.prepareBefore = cutoff;
+      return;
+    }
+    this.prepareBefore = 0;
+    const bytes = this.takeFrame(m, this.frameBuffer);
+    this.preparedFrame = m.frameCount;
+    this.send(
+      { type: "prepare", epoch: this.epoch, frameCount: m.frameCount, bytes },
+      [bytes.buffer],
+    );
+  }
+
   private update(id?: number): void {
     const m = this.machine;
     if (!m) return;
     if (id === undefined) {
+      this.prepareBefore = 0;
       const now = performance.now();
       if (this.running && this.freeRun && now - this.lastUpdate < 20) return;
       this.lastUpdate = now;
     }
     const state = this.state();
+    if (
+      id === undefined &&
+      this.preparedFrame === m.frameCount &&
+      this.running &&
+      !this.freeRun
+    ) {
+      this.preparedFrame = -1;
+      this.lastFrame = m.frameCount;
+      this.dirty = false;
+      this.send({ type: "present", epoch: this.epoch, state });
+      return;
+    }
     if (
       (id === undefined || !this.running) &&
       !m.videoPresetPending &&
@@ -115,23 +168,7 @@ export class WorkerEngine {
       this.frameBuffer &&
       (this.dirty || m.frameCount !== this.lastFrame)
     ) {
-      let bytes = this.frameBuffer;
-      if (this.rawFrames) {
-        const capture = m.video.rawCompleted ?? m.video.completed;
-        const length = compactCaptureByteLength(capture);
-        if (bytes.length < length)
-          bytes = new Uint8ClampedArray(
-            Math.max(length, Math.ceil(bytes.length * 1.5)),
-          );
-        bytes = bytes.subarray(0, length);
-        copyCompactCapture(capture, bytes);
-      } else {
-        // The preset may have switched while this buffer was waiting.
-        if (bytes.length !== this.frameBytes())
-          bytes = new Uint8ClampedArray(this.frameBytes());
-        bytes.set(m.renderFrame(this.border));
-      }
-      this.frameBuffer = undefined;
+      const bytes = this.takeFrame(m, this.frameBuffer);
       this.lastFrame = m.frameCount;
       this.dirty = false;
       this.send(
@@ -177,6 +214,7 @@ export class WorkerEngine {
     };
     this.loop = createHostLoop(drive, {
       framePacing: true,
+      onFrameReady: (cutoff) => this.prepareFrame(cutoff),
       freeRun: () => this.freeRun,
       workBudgetMs: WORKER_EXECUTION_BUDGET_MS,
       // Return to the worker task queue between batches so commands can run.
@@ -233,7 +271,10 @@ export class WorkerEngine {
   receive(message: ToWorker): void {
     if ("recycle" in message) {
       if (message.recycle === "frame") {
-        if (message.presented === false) this.dirty = true;
+        if (message.presented === false) {
+          this.dirty = true;
+          this.preparedFrame = -1;
+        }
         // One display buffer in flight. A preset change may change its size.
         if (!this.machine) return;
         const length = this.frameBytes();
@@ -245,7 +286,9 @@ export class WorkerEngine {
         )
           ? new Uint8ClampedArray(message.bytes.buffer)
           : new Uint8ClampedArray(length);
-        if (
+        if (this.running && this.prepareBefore > performance.now())
+          this.prepareFrame(this.prepareBefore);
+        else if (
           !this.running &&
           (this.dirty || this.lastFrame !== this.machine.frameCount)
         )
@@ -277,9 +320,14 @@ export class WorkerEngine {
   }
   private execute({ id, epoch, command: c }: Request): void {
     // Finish partial capture under its old epoch; the client rejects stale PCM.
-    if (epoch !== this.epoch) this.machine?.flushSound();
+    if (epoch !== this.epoch) {
+      this.prepareBefore = 0;
+      this.preparedFrame = -1;
+      this.machine?.flushSound();
+    }
     this.epoch = epoch;
     if (c.type === "init") {
+      this.preparedFrame = -1;
       this.pendingExtended = undefined;
       this.rawFrames = c.rawFrames ?? false;
       this.machine = createMachine({

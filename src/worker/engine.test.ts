@@ -540,11 +540,13 @@ it("defers host video changes to the next frame while running", () => {
     const state = h.send({ type: "inspect", address: 0, length: 0 }).state;
     expect(state?.extendedMode).toBe(true);
     expect(state?.frameCount).toBeGreaterThan(1);
-    const frame = h.messages.findLast((m) => m.type === "frame");
-    expect(frame?.type === "frame" && frame.compact).toBe(true);
-    expect(frame?.type === "frame" && frame.bytes.length).toBeLessThan(
+    const frame = h.messages.findLast((m) => m.type === "prepare");
+    expect(frame?.bytes.length).toBeLessThan(
       compactCaptureCapacity(LVIV_VIDEO_PRESET.pixelsPerFrame),
     );
+    expect(
+      h.messages.find((m) => m.type === "present")?.state.extendedMode,
+    ).toBe(true);
     h.send({ type: "run", value: false });
   } finally {
     h.engine.dispose();
@@ -640,6 +642,10 @@ it("acknowledges input without releasing an eagerly computed frame before its de
   try {
     h.send({ type: "run", value: true });
     vi.advanceTimersByTime(6);
+    const early = h.messages.find((m) => m.type === "prepare");
+    if (!early) throw Error("No early frame");
+    expect(early.frameCount).toBe(1);
+    expect(h.ticks()).toBe(0);
     const before = h.messages.length;
     const pressed = h.send({
       type: "keyboard",
@@ -649,9 +655,16 @@ it("acknowledges input without releasing an eagerly computed frame before its de
     expect(pressed.state?.keys).toEqual(["A"]);
     expect(pressed.state?.frameCount).toBe(1);
     vi.advanceTimersByTime(14);
-    expect(h.messages.filter((m) => m.type === "frame")).toHaveLength(0);
+    expect(
+      h.messages.filter((m) => m.type === "present" || m.type === "frame"),
+    ).toHaveLength(0);
+    expect(h.messages.filter((m) => m.type === "prepare")).toHaveLength(1);
     vi.advanceTimersByTime(2);
-    expect(h.messages.filter((m) => m.type === "frame")).toHaveLength(1);
+    const due = h.messages.filter((m) => m.type === "present");
+    expect(due).toHaveLength(1);
+    expect(due[0].state.frameCount).toBe(1);
+    expect(due[0].state.keys).toEqual(["A"]);
+    expect(h.ticks()).toBe(PENTAGON_VIDEO_PRESET.pixelsPerFrame);
   } finally {
     h.engine.dispose();
   }
@@ -707,6 +720,63 @@ it("returns to the raster boundary after snapshot firmware runs during the deadl
     expect(next.state?.framePosition).toBe(0);
     expect(h.ticks()).toBe(2 * PENTAGON_VIDEO_PRESET.pixelsPerFrame);
   } finally {
+    h.engine.dispose();
+  }
+});
+
+it.each([6, 19])(
+  "handles a buffer returned %i ms into the next frame",
+  (delay) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const h = harness(true);
+    try {
+      h.send({ type: "run", value: true });
+      vi.advanceTimersByTime(21 + delay);
+      const first = h.messages.find((m) => m.type === "prepare");
+      if (!first) throw Error("Expected first prepared frame");
+      expect(h.messages.filter((m) => m.type === "prepare")).toHaveLength(1);
+      expect(h.messages.filter((m) => m.type === "present")).toHaveLength(1);
+      h.engine.receive(
+        structuredClone(
+          { recycle: "frame" as const, bytes: first.bytes, presented: true },
+          { transfer: [first.bytes.buffer] },
+        ),
+      );
+      expect(first.bytes.byteLength).toBe(0);
+      const prepared = delay === 6;
+      expect(h.messages.filter((m) => m.type === "prepare")).toHaveLength(
+        prepared ? 2 : 1,
+      );
+      vi.advanceTimersByTime(21 - delay);
+      const visible = h.messages.filter(
+        (m) => m.type === "present" || m.type === "frame",
+      );
+      expect(visible.map((m) => m.state.frameCount)).toEqual([1, 2]);
+      expect(visible[1].type).toBe(prepared ? "present" : "frame");
+      expect(h.ticks()).toBe(2 * PENTAGON_VIDEO_PRESET.pixelsPerFrame);
+    } finally {
+      h.engine.dispose();
+    }
+  },
+);
+
+it("keeps Free run on the direct compact transfer path", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  // Switch before the first paced callback, then bound fake work by sampling
+  // a progressing host clock once per chunk.
+  const h = harness(true);
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => ++now);
+  try {
+    h.send({ type: "freeRun", value: true }, 1);
+    h.send({ type: "run", value: true }, 1);
+    vi.advanceTimersByTime(8);
+    expect(
+      h.messages.some((m) => m.type === "prepare" || m.type === "present"),
+    ).toBe(false);
+    expect(h.messages.some((m) => m.type === "frame" && m.compact)).toBe(true);
+  } finally {
+    clock.mockRestore();
     h.engine.dispose();
   }
 });
